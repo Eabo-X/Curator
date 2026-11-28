@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validation plans are explicit requirements, not fabricated passing results."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .contracts import ContractError, EvalPendingError, require_eval
+
+CHECKS = {
+    "tracking": [
+        "immutable_reruns",
+        "source_row_roundtrip",
+        "rejected_records",
+        "split_merge_lineage",
+        "failure_resume",
+        "concurrent_commit",
+        "empty_snapshot",
+        "tamper_detection",
+    ],
+    "adapter": [
+        "field_mapping",
+        "original_id_retention",
+        "malformed_records",
+        "source_bytes",
+        "schema_and_counts",
+        "restart_roundtrip",
+    ],
+    "cleaning": [
+        "contract_and_lineage",
+        "single_change_ablation",
+        "source_language_length_controls",
+        "paired_proxy",
+        "repeat_seed",
+        "scale_confirmation",
+    ],
+    "dedup": [
+        "reference_golden_vectors",
+        "cross_source_exact",
+        "candidate_chain",
+        "containment_boundary",
+        "representative_survival",
+        "large_cluster_limits",
+        "source_exemptions",
+        "false_positive_false_negative_audit",
+        "paired_proxy",
+    ],
+    "decontamination": [
+        "sealed_eval_manifest",
+        "reference_feature_views",
+        "short_record_exceptions",
+        "common_feature_df",
+        "literal_match_evidence",
+        "positive_injections",
+        "hard_negatives",
+        "per_mechanism_precision_recall",
+    ],
+    "quality_classifier": [
+        "score_schema_and_missing_values",
+        "domain_and_language_audit",
+        "real_qwen_token_weights",
+        "frozen_reference_percentiles",
+        "tied_scores",
+        "bucket_inventory",
+        "paired_proxy",
+        "repeat_seed",
+        "scale_confirmation",
+    ],
+    "domain_clustering": [
+        "embedding_contract",
+        "spherical_kmeans_parity",
+        "cosine_average_linkage",
+        "exactly_twenty_domains",
+        "stable_assignments",
+        "source_quality_length_coverage",
+        "paired_proxy",
+    ],
+    "tokenizer": [
+        "pinned_qwen_assets",
+        "special_tokens_and_eod",
+        "bin_idx_roundtrip",
+        "document_token_lineage",
+        "effective_token_accounting",
+    ],
+    "data_mix_structure": [
+        "frozen_pool_and_domain_axes",
+        "feasible_token_weights",
+        "exposure_limits",
+        "fixed_base_and_budget",
+        "paired_proxy",
+        "predictor_holdout",
+        "proposal_retraining",
+        "repeat_seed",
+        "scale_confirmation",
+    ],
+    "new_data": [
+        "full_stages_one_two_three",
+        "source_and_quality_audit",
+        "cross_pool_dedup",
+        "sealed_eval_decontamination",
+        "paired_inclusion_cpt",
+        "repeat_seed",
+        "admission_report",
+    ],
+}
+EVAL_DEPENDENT = frozenset(
+    {
+        "cleaning",
+        "dedup",
+        "decontamination",
+        "quality_classifier",
+        "domain_clustering",
+        "data_mix_structure",
+        "new_data",
+    }
+)
+
+
+def validation_plan(kind: str, eval_manifest: str | None = None) -> dict[str, Any]:
+    if kind not in CHECKS:
+        msg = f"Unknown component kind: {kind}"
+        raise ContractError(msg)
+    status, reference = "validation_not_run", None
+    if kind in EVAL_DEPENDENT:
+        try:
+            reference = require_eval(eval_manifest)
+        except EvalPendingError:
+            status = "eval_pending"
+    return {
+        "kind": kind,
+        "status": status,
+        "evaluation_manifest_sha256": reference["manifest_sha256"] if reference else None,
+        "checks": [{"name": name, "status": "not_run"} for name in CHECKS[kind]],
+        "promotion_allowed": False,
+        "experiment_controls": [
+            "input_artifact_ids",
+            "candidate_change",
+            "base_checkpoint_revision",
+            "qwen_tokenizer_revision",
+            "effective_token_budget",
+            "background_mix",
+            "seed",
+            "evaluation_protocol",
+        ],
+    }
+
+
+def main_pipeline_plan(config: dict[str, Any]) -> dict[str, Any]:
+    eval_reference = None
+    if config.get("eval_manifest"):
+        eval_reference = require_eval(config["eval_manifest"])
+    pending = "eval_pending" if eval_reference is None else "integration_pending"
+    return {
+        "evaluation_status": pending,
+        "stages": [
+            {"stage": 1, "name": "ingest_normalize", "implementation": "bounded_jsonl_parquet", "state": "available"},
+            {
+                "stage": 2,
+                "name": "clean_exact_candidates_verify",
+                "implementation": "marin_bounded_adapter",
+                "state": "requires_compatible_native_environment",
+            },
+            {
+                "stage": 2,
+                "name": "decontamination_and_final_selection",
+                "implementation": "marin_integration_pending",
+                "state": pending,
+            },
+            {
+                "stage": 3,
+                "name": "quality_scoring_and_percentiles",
+                "implementation": "percentile_math_ready_model_adapter_pending",
+                "state": "blocked_by_stage_2",
+            },
+            {
+                "stage": 4,
+                "name": "domain20_qwen_climb",
+                "implementation": "inventory_and_proposals_ready_training_adapters_pending",
+                "state": "blocked_by_stage_3",
+            },
+        ],
+        "validation_branches": ["new_data", "cleaning", "quality_classifier", "data_mix_structure"],
+        "reference_eval_materials_auto_loaded": False,
+    }

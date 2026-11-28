@@ -11,6 +11,10 @@
 
 # NVIDIA NeMo Curator
 
+> **neuralands pretraining pipeline:** See [主流程、追踪与组件验证规范](recipes/pretrain/README.md)
+> for this fork's four-stage data recipe, immutable snapshots, Marin dedup adapters,
+> new-data admission and component validation. Evaluation-dependent execution remains gated.
+
 **NeMo Curator helps ML engineers and data teams build repeatable, GPU-accelerated pipelines that load, filter, deduplicate, and transform large text, image, video, and audio datasets for AI training.** Run the same pipeline on a laptop or across a multi-node Ray cluster.
 
 > *Part of the [NVIDIA NeMo](https://www.nvidia.com/en-us/ai-data-science/products/nemo/) software suite for managing the AI agent lifecycle.*
