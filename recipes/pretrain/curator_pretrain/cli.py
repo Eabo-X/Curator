@@ -20,6 +20,12 @@ from .validation import CHECKS, main_pipeline_plan, validation_plan
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="curator-pretrain")
     commands = parser.add_subparsers(dest="command", required=True)
+    pool_import = commands.add_parser(
+        "import-pool", help="Seal existing external curation, CPT reports and approval evidence"
+    )
+    pool_import.add_argument("--root", type=Path, required=True)
+    pool_import.add_argument("--manifest", type=Path, required=True)
+    pool_import.add_argument("--resume-run-id")
     plan = commands.add_parser("plan", help="Describe implementation and evaluation gates without running models")
     plan.add_argument("--config", type=Path, required=True)
     plan.add_argument(
@@ -67,10 +73,14 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901
     args = _parser().parse_args(argv)
     try:
-        if args.command == "trace":
+        if args.command == "import-pool":
+            from .pool_import import import_pool
+
+            result = import_pool(args.root, args.manifest, args.resume_run_id)
+        elif args.command == "trace":
             result = trace_record(ArtifactStore(args.root), args.artifact_id, args.record_id)
         elif args.command == "compare":
             result = compare_artifacts(ArtifactStore(args.root), args.left, args.right)

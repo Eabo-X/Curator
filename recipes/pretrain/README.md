@@ -1,5 +1,7 @@
 # 预训练数据与组件贡献指南
 
+已有去污染记录、CPT 报告和准入决定时，可用 `curator-pretrain import-pool` 导入语料或扩充历史 Pool。清单示例和重试方法见[已验收语料的 Pool 导入指南](../../fern/versions/main/pages/curate-text/tutorials/pretrain-pool-import.mdx)。
+
 本指南面向两类贡献者：
 
 - **贡献数据与清洗结果**：接入一个新数据集，或从同一个 L1 用不同清洗方法生成可比较的 L2。
