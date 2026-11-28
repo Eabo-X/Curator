@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,11 @@ DEFAULT_CATALOG = Path(__file__).resolve().parents[1] / "configs" / "decontamina
 def load_catalog(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
     path = path.resolve(strict=True)
     catalog = json.loads(path.read_text(encoding="utf-8"))
+    _validate_catalog(catalog)
+    return {**catalog, "catalog_sha256": file_sha256(path)}
+
+
+def _validate_catalog(catalog: dict[str, Any]) -> None:
     if (
         catalog.get("schema_version") != "1.0"
         or catalog.get("kind") != "decontamination_union_catalog"
@@ -42,7 +49,6 @@ def load_catalog(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
         ):
             msg = "A custom catalog may extend the requested union, but cannot drop a required target or narrow its scope"
             raise ContractError(msg)
-    return {**catalog, "catalog_sha256": file_sha256(path)}
 
 
 def catalog_status(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
@@ -224,3 +230,49 @@ def check_eval_manifest(manifest_path: str | None, catalog_path: Path = DEFAULT_
         "manifest_directory": str(path.parent),
         "catalog_target_count": len(required),
     }
+
+
+def verify_frozen_eval(evaluation: object, proof_root: Path, frozen_files: dict[str, Any]) -> None:
+    """Recheck sealed evidence without depending on mutable external eval paths."""
+    if not isinstance(evaluation, dict):
+        msg = "L2 requires the actual evaluation configuration consumed by decontamination"
+        raise ContractError(msg)
+    decoded = {}
+    for name in ("eval_catalog", "eval_manifest"):
+        frozen = frozen_files.get(name, {})
+        payload = frozen.get("utf8_json")
+        if not isinstance(payload, str) or hashlib.sha256(payload.encode("utf-8")).hexdigest() != frozen.get("sha256"):
+            msg = "Evaluation evidence needs the original frozen manifest and catalog bytes"
+            raise ContractError(msg)
+        decoded[name] = json.loads(payload)
+    catalog, manifest = decoded["eval_catalog"], decoded["eval_manifest"]
+    _validate_catalog(catalog)
+    if (
+        manifest.get("status") != "sealed"
+        or manifest.get("schema_version") != "2.0"
+        or manifest.get("kind") != "decontamination_eval_manifest"
+        or not manifest.get("eval_suite_id")
+        or not manifest.get("revision")
+        or manifest.get("catalog_sha256") != frozen_files["eval_catalog"]["sha256"]
+        or evaluation.get("manifest_sha256") != frozen_files["eval_manifest"]["sha256"]
+        or {key: evaluation.get(key) for key in manifest} != manifest
+    ):
+        msg = "Decontamination did not consume this exact sealed evaluation union"
+        raise ContractError(msg)
+    local = deepcopy(manifest)
+    for target in local["targets"]:
+        report = target["coverage_report"]
+        report["path"] = f"eval-index/sealed-coverage/{report['sha256']}.json"
+    for entry in local["files"]:
+        entry["path"] = f"eval-index/sealed-inputs/{entry['sha256']}.parquet"
+    required = {item["id"]: item for item in catalog["union_targets"] if item.get("required_in_union", False)}
+    by_id = _validated_targets(local, required, proof_root)
+    counts = dict.fromkeys(required, 0)
+    seen_files: set[tuple[str, str]] = set()
+    seen_records: dict[str, set[str]] = {identity: set() for identity in required}
+    for entry in local["files"]:
+        identity, count = _validated_file(entry, proof_root, set(required), seen_files, seen_records)
+        counts[identity] += count
+    if any(counts[identity] != by_id[identity]["expected_records"] for identity in required):
+        msg = "Frozen evaluation evidence omits required records"
+        raise ContractError(msg)

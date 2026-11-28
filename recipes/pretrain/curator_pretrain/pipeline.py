@@ -522,6 +522,7 @@ class MainPipeline(TrackedRun):
                 "normalization_status": "completed",
                 "deduplication_status": "completed",
                 "dedup_reference_pool_artifact_id": reference.artifact_id,
+                "processing_role": "dedup_detection",
                 "decontamination_status": "eval_pending",
                 "eligible_for_training": False,
             }
@@ -536,6 +537,7 @@ class MainPipeline(TrackedRun):
             {
                 "deduplication_status": "completed",
                 "dedup_reference_pool_artifact_id": reference.artifact_id,
+                "dedup_evidence_artifact_id": marked.artifact_id,
                 "decontamination_status": "eval_pending",
             },
             reason_field="trace_selection_reason",
@@ -564,6 +566,7 @@ class MainPipeline(TrackedRun):
             msg = "Evaluation manifest changed after configuration was frozen"
             raise ContractError(msg)
         policy = common_policy(self.config)["decontamination"]
+        dedup_evidence = self.store.verify(parent)["metadata"]["dedup_evidence_artifact_id"]
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             cache = build_eval_index(evaluation, snapshot.work / "eval-index", policy, self._executor())
@@ -594,6 +597,7 @@ class MainPipeline(TrackedRun):
                 "normalization_status": "completed",
                 "deduplication_status": "completed",
                 "decontamination_status": "detected",
+                "processing_role": "decontamination_detection",
                 "eligible_for_training": False,
                 "evaluation_manifest_sha256": evaluation["manifest_sha256"],
                 "eval_catalog_sha256": evaluation["catalog_sha256"],
@@ -620,6 +624,9 @@ class MainPipeline(TrackedRun):
                 "quality_scoring_status": "not_run",
                 "clustering_status": "not_run",
                 "dedup_reference_pool_artifact_id": reference.artifact_id,
+                "dedup_evidence_artifact_id": dedup_evidence,
+                "dedup_result_artifact_id": parent.artifact_id,
+                "decontamination_evidence_artifact_id": marked.artifact_id,
                 "evaluation_manifest_sha256": evaluation["manifest_sha256"],
                 "eval_catalog_sha256": evaluation["catalog_sha256"],
             },

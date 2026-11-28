@@ -24,6 +24,8 @@
 
 **[每一步的参数定义与默认值 →](recipes/pretrain/PARAMETERS.md)** · [版本化 Marin profile →](recipes/pretrain/configs/marin-profiles.json) · [Eval 联合目录（待物化）→](recipes/pretrain/configs/decontamination-union-catalog.json)
 
+**[L0–L4：每层标签怎么填、何时验收、缺什么就停在哪里 →](recipes/pretrain/LAYERS.md)**
+
 数据层级：**L0 原始 → L1 归一化 → L2 按原数据集与 eval 去重去污（无评分、无聚类）→ L3 评分＋聚类 → L4 专项高质量数据**。层级与四个流程阶段分别记录。
 
 **L3 保留正文与 Qwen tokenized 两份 Parquet 产物**；训练分词在评分和聚类完成后进行，tokenized 版固定引用原正文版本。

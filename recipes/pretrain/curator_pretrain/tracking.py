@@ -112,6 +112,7 @@ class TrackedRun(ABC):
                 "actual_input_paths": source["files"],
                 "upstream_level": source.get("upstream_level"),
                 "data_types": source.get("data_types", ["other"]),
+                "language": source.get("language"),
                 "level": "L0",
                 "level_schema_version": LEVEL_SCHEMA_VERSION,
             }

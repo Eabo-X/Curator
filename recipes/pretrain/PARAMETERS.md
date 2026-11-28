@@ -2,6 +2,23 @@
 
 本文件定义贡献者每一步需要填写或审查的参数。[main.json](configs/main.json) 是运行入口；[marin-profiles.json](configs/marin-profiles.json) 是 normalize、dedup、decontam 的集中语义配置。参考固定为 Marin `e19b29901a8da95c5898d38973448ecf61509fa2`，不是随上游 main 自动变化的默认值。所有有效配置、profile 内容与 SHA-256 进入运行记录和恢复校验。
 
+## 对齐复查结论与明确差异
+
+**核心语义数值已按固定 Marin 源码对齐；尚不能称为整条分布式生产流程完全等价。** 使用的处理层级和标签见 [LAYERS.md](LAYERS.md)；误删/漏检反面案例见 [README](README.md#marin-dedup误删和漏检的反面案例)。
+
+| 范围 | 核对结果 | 使用边界 |
+| --- | --- | --- |
+| Normalize | 128 字符空白段、UTF-8 replacement/str、XXH3-128、源内 exact 对齐 | source Adapter 仍是 NeMo 的薄适配；源内 exact 的实际 GPU 集成待验证。 |
+| Fuzzy 候选 | 字符 5-gram、286 分量、26 band、seed 42、原文前缀 500000 字符对齐 | 使用 pinned dupekit CleanText/签名/band 哈希，不能以 NeMo 默认 MinHash 直接替代。 |
+| 最终核验 | word 3-gram、containment 0.75、256 小簇界、32 探针、512 posting、32 候选，文档/簇字符界对齐 | 不同字符/词/token 单位不可混用；生产拆分/分批尚未完整迁入。 |
+| 去污特征与阈值 | n=13、stride=0、双换行段、overlap=0.5、普通 min hits=2、短 exact min words=3，对齐 pinned 内核 | 包括单特征/短记录 fallback；不保证语义改写或大小写变体都召回。 |
+| Bloom 与 DF 数值 | capacity=50000000、FPR=1e-9；源内样本5000、比例0.005、min DF5；跨源每源样本1000000、min DF50、至少3源，对齐 | **DF 样本次序仍未逐样本对齐**：本项目按内容 ID/业务 ID 固定，Marin 从 normalized shard/row 顺序取样。此处仍是待完成的对齐工作；具体 drop set 和处理结果须对照后验收，不能视为已完全等价。 |
+| 生产大簇 | 只复用了边界与核验内核，完整调度未迁入 | 上游采样 `stride=256`（每 256 行取样）、物化 `output_shards=8192`（输出分片数）、`groups_per_shard=8`（每片组数）、`split_ngram_size=5`（拆分签名字符长度）、`split_subdivisions=16`（细分数）目前**不是本项目已接线的可调参数**；触边报错。 |
+| 语义域聚类 | 方法采用 Marin spherical K-means/余弦 average-linkage；配置细簇5000 | 最终20域是项目要求；参考默认视图40域，不能说域数与 Marin 相同。聚类执行器尚待迁入。 |
+| Quality / Mix | 按项目选择 Nemotron-CC 或 CLIMB、percentile、CLIMB steps5–8 | 不要求匹配 Marin 质量或配比 recipe；模型和训练执行器待接，不把配置视为实验结果。 |
+
+具名来源例外、实验 profile 允许明确偏离默认值，但必须记录原因、全部有效参数和独立验证。工程资源、重分片与并发不能悄悄改变处理语义。CPU 内核/契约检查也不能代替 Linux/Ray/GPU 端到端对照。
+
 ## 配置选择与来源差异
 
 | 参数 | 定义、取值与使用规则 |
@@ -68,6 +85,8 @@ NeMo `BaseFileReader/ParquetReaderStage` 负责读入，薄 Adapter 处理映射
 | `keep_fuzzy_duplicates` | 源级保留被标记 fuzzy 文档的布尔政策，默认 `false`。 | `true` 仍保存检测、核验和代表证据；不豁免 exact 和 decontam。 |
 
 表中 `minhash/verification/limits/keep_fuzzy_duplicates` 位于 profile 的 `dedup` 下。精确代表以来源名、原文件序号、row group、行号及业务 ID 升序确定；核验以内容 ID 排序，相同内容的平局沿用这一来源顺序，防止 exact 与 fuzzy 选不同代表而把整组全部删除。
+
+核验对少于 3 个 whitespace words 的非空文本使用整条 casefold 后文本作为单一 shingle；仅空白切词后为空时返回空集合。短文本/无空白语种的近重复召回须单独审计，不能自行改成字符或 Qwen BPE 核验后仍称同一规则。
 
 候选图与最后删除是两个操作。主线复用 NeMo 原生分布式 exact、MinHash Stage 的 IO/lifecycle、LSH shuffle、bucket-to-edges 和 cuGraph connected components。Marin 的 Rust `dupekit` 实现补齐 CleanText、签名与 band 哈希差异，vendored 的 containment 内核补齐最终核验；不把 NeMo 的原生随机哈希默认值宣称为 Marin 等价。
 

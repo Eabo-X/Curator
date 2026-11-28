@@ -35,7 +35,7 @@ from .contracts import (
     validate_level_metadata,
 )
 
-CHANNELS = frozenset({"data", "attributes", "lineage", "decisions", "rejected", "errors"})
+CHANNELS = frozenset({"data", "attributes", "reports", "lineage", "decisions", "rejected", "errors"})
 RECORD_COLUMN_TYPES = {
     name: pa.string()
     for name in sorted(
@@ -246,11 +246,16 @@ class Snapshot:
 
     def _validate_levels(self, metadata: dict[str, Any]) -> None:
         kind = metadata.get("artifact_kind", "corpus")
+        if kind == "report":
+            from .reports import validate_report
+
+            validate_report(self, metadata)
+            return
         if kind == "attributes":
             self._validate_attribute_artifact(metadata)
             return
         if kind != "corpus":
-            msg = "An artifact must declare corpus or attributes kind"
+            msg = "An artifact must declare corpus, attributes or report kind"
             raise ContractError(msg)
         validate_level_metadata(metadata)
         if metadata["level"] == "L0":
@@ -323,6 +328,11 @@ class Snapshot:
             raise ContractError(msg)
         parent = parents[0]
         parent_metadata = self.store.verify(parent)["metadata"]
+        from .boundaries import PUBLICATION_SCHEMA_VERSION
+
+        if parent_metadata.get("publication_schema_version") != PUBLICATION_SCHEMA_VERSION:
+            msg = "Tokenization requires a text parent validated under the current publication gates"
+            raise ContractError(msg)
         if (
             parent_metadata.get("level") != metadata["level"]
             or parent_metadata.get("representation", "text") != "text"
@@ -334,15 +344,35 @@ class Snapshot:
             "domain_mapping_artifact_id",
             "evaluation_manifest_sha256",
             "dedup_reference_pool_artifact_id",
+            "l2_parent_artifact_id",
+            "quality_attributes_artifact_id",
+            "domain_attributes_artifact_id",
+            "specialized_validation_artifact_id",
+            "l3_parent_artifact_id",
+            "dedup_evidence_artifact_id",
+            "dedup_result_artifact_id",
+            "decontamination_evidence_artifact_id",
         ):
             if parent_metadata.get(field) != metadata.get(field):
                 msg = "Tokenization cannot change quality, domains or prior dedup/decontam evidence"
                 raise ContractError(msg)
-        key_fields = ["trace_record_id", "trace_content_hash", "domain_id"]
+        key_fields = [
+            "trace_record_id",
+            *sorted(PROTECTED_COLUMNS - {"trace_record_id"}),
+            "trace_source_locator",
+            "data_types",
+            "language",
+            "domain_id",
+            "cluster_id",
+        ]
         original = self.store.read_rows(parent)
+        from .reports import quality_policies, resolve_report
+
+        quality_policy, _ = resolve_report(self.store, metadata["quality_policy_artifact_id"], "quality_policy")
         quality_fields = {"quality_score", "quality_bucket"} & {
             original_field for row in original for original_field in row
         }
+        quality_fields.update(field for field, _ in quality_policies(quality_policy["metadata"]))
         if any(not quality_fields <= set(pq.ParquetFile(path).schema_arrow.names) for path in paths):
             msg = "Tokenized L3 must retain the text parent's quality fields"
             raise ContractError(msg)
@@ -354,24 +384,32 @@ class Snapshot:
             msg = "Tokenized L3 must preserve every text-parent document exactly once, with unchanged hash/domain"
             raise ContractError(msg)
         if metadata["append_eod"]:
-            for path in paths:
-                if any(
-                    values[-1] != metadata["eod_token_id"]
-                    for values in pq.ParquetFile(path).read(columns=["input_ids"])["input_ids"].to_pylist()
-                ):
-                    msg = "Tokenized documents must end with the declared Qwen EOD token when append_eod=True"
-                    raise ContractError(msg)
+            self._validate_eod(paths, metadata["eod_token_id"])
+
+    @staticmethod
+    def _validate_eod(paths: list[Path], eod_token_id: int) -> None:
+        for path in paths:
+            if any(
+                values[-1] != eod_token_id
+                for values in pq.ParquetFile(path).read(columns=["input_ids"])["input_ids"].to_pylist()
+            ):
+                msg = "Tokenized documents must end with the declared Qwen EOD token when append_eod=True"
+                raise ContractError(msg)
 
     @staticmethod
     def _validate_scored_domains(parquet: pq.ParquetFile) -> None:
         names = set(parquet.schema_arrow.names)
         quality_fields = {"quality_score", "quality_bucket"} & names
-        if not quality_fields or "domain_id" not in names:
-            msg = "L3/L4 corpus records require both a quality result (score or bucket) and domain_id"
+        if not {"quality_bucket", "cluster_id", "domain_id"} <= names:
+            msg = "L3/L4 corpus records require quality_bucket, integer cluster_id and domain_id; raw scores are checked against the policy"
             raise ContractError(msg)
         table = parquet.read(columns=sorted(quality_fields | {"domain_id"}))
         for field in quality_fields:
             Snapshot._validate_quality_column(table[field], field)
+        cluster = parquet.read(columns=["cluster_id"])["cluster_id"]
+        if cluster.null_count or not pa.types.is_integer(cluster.type) or pc.any(pc.less(cluster, 0)).as_py():
+            msg = "Corpus cluster_id must be a non-null nonnegative integer from the frozen mapping"
+            raise ContractError(msg)
         domain = table["domain_id"]
         domain_type = domain.type.value_type if pa.types.is_dictionary(domain.type) else domain.type
         if (
@@ -409,7 +447,7 @@ class Snapshot:
         ):
             msg = "Scoring/clustering attributes are ungraded L2-to-L3 sidecars, not an L2 corpus"
             raise ContractError(msg)
-        allowed_ids = self._attribute_parent_ids()
+        allowed_ids = self._attribute_parent_ids(metadata.get("l2_parent_artifact_id"))
         seen: set[str] = set()
         for path in paths:
             parquet = pq.ParquetFile(path)
@@ -428,20 +466,30 @@ class Snapshot:
                 msg = "Attribute identities must be unique keys from the declared L2 corpus inputs"
                 raise ContractError(msg)
             seen.update(distinct)
+        if metadata["processing_state"] == "completed" and seen != allowed_ids:
+            msg = "Completed preparation attributes must cover the entire frozen L2 cohort"
+            raise ContractError(msg)
 
-    def _attribute_parent_ids(self) -> set[str]:
+    def _attribute_parent_ids(self, cohort_id: str | None = None) -> set[str]:
         identities: set[str] = set()
         if not self.application.inputs:
             msg = "L3 preparation attributes must reference the fixed L2 corpus inputs"
             raise ContractError(msg)
         for ref in self.application.inputs:
             metadata = self.store.verify(ref)["metadata"]
+            if metadata.get("artifact_kind") == "report":
+                continue
             validate_level_metadata(metadata)
             if metadata["level"] != "L2":
                 msg = "L3 preparation attributes must reference L2 corpus inputs"
                 raise ContractError(msg)
+            if cohort_id is not None and ref.artifact_id != cohort_id:
+                continue
             for path in (self.store.root / ref.relative_path / "data").glob("*.parquet"):
                 identities.update(pq.read_table(path, columns=["trace_record_id"])["trace_record_id"].to_pylist())
+        if cohort_id is not None and cohort_id not in {ref.artifact_id for ref in self.application.inputs}:
+            msg = "The attribute cohort must be a consumed L2 artifact"
+            raise ContractError(msg)
         return identities
 
     def commit(self, metadata: dict[str, Any]) -> ArtifactRef:
@@ -449,11 +497,19 @@ class Snapshot:
             msg = "Snapshot already committed"
             raise ContractError(msg)
         app = self.application
-        if not any((self.work / channel).exists() for channel in ("data", "raw", "attributes")):
+        if not any((self.work / channel).exists() for channel in ("data", "raw", "attributes", "reports")):
             msg = "A snapshot needs a materialized main result, including for empty output"
             raise ContractError(msg)
-        metadata = {"level_schema_version": LEVEL_SCHEMA_VERSION, "eligible_for_training": False, **metadata}
+        from .boundaries import PUBLICATION_SCHEMA_VERSION, validate_publication
+
+        metadata = {
+            "level_schema_version": LEVEL_SCHEMA_VERSION,
+            "publication_schema_version": PUBLICATION_SCHEMA_VERSION,
+            "eligible_for_training": False,
+            **metadata,
+        }
         self._validate_levels(metadata)
+        validate_publication(self, metadata)
         inventory = []
         for path in sorted(self.work.rglob("*")):
             if not path.is_file():
@@ -475,7 +531,9 @@ class Snapshot:
                 stream.write(canonical_json(item) + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
-        primary_prefixes = ("attributes/",) if metadata.get("artifact_kind") == "attributes" else ("data/", "raw/")
+        primary_prefixes = {"attributes": ("attributes/",), "report": ("reports/",)}.get(
+            metadata.get("artifact_kind"), ("data/", "raw/")
+        )
         logical_files = [item for item in inventory if item["path"].startswith(primary_prefixes)]
         manifest = {
             "schema_version": "1.0",
@@ -581,6 +639,7 @@ class ArtifactStore:
                 "operation": operation,
                 "parameters": parameters,
                 "input_contents": [m["logical_digest"] for m in input_manifests],
+                "input_manifest_sha256": [ref.manifest_sha256 for ref in inputs],
                 "code": code_identity(self.run_info(run_id)["code"]),
                 "execution": self.run_info(run_id).get("execution"),
             }

@@ -112,6 +112,16 @@ CHECKS = {
         "repeat_seed",
         "admission_report",
     ],
+    "specialized_data": [
+        "complete_l3_input",
+        "specialized_type_and_provenance",
+        "task_correctness_and_format",
+        "source_quality_length_coverage",
+        "acceptance_criteria_preregistered",
+        "paired_proxy",
+        "nonregression",
+        "repeat_seed",
+    ],
 }
 EVAL_DEPENDENT = frozenset(
     {
@@ -122,6 +132,7 @@ EVAL_DEPENDENT = frozenset(
         "domain_clustering",
         "data_mix_structure",
         "new_data",
+        "specialized_data",
     }
 )
 

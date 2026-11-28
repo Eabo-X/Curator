@@ -44,6 +44,9 @@ def trace_record(store: ArtifactStore, artifact_id: str, record_id: str) -> dict
 
 def compare_artifacts(store: ArtifactStore, left_id: str, right_id: str) -> dict[str, Any]:
     left_ref, right_ref = store.resolve(left_id), store.resolve(right_id)
+    if any(store.verify(ref)["metadata"].get("artifact_kind", "corpus") != "corpus" for ref in (left_ref, right_ref)):
+        msg = "Record comparison consumes corpus artifacts; inspect report/attribute tables separately"
+        raise ContractError(msg)
     left = {r["trace_record_id"]: r for r in store.read_rows(left_ref)}
     right = {r["trace_record_id"]: r for r in store.read_rows(right_ref)}
     return {

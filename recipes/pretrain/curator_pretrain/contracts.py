@@ -154,9 +154,21 @@ def _validate_level_evidence(metadata: dict[str, Any], level: str) -> None:
         msg = "L2 and above require the consumed sealed evaluation manifest SHA-256"
         raise ContractError(msg)
     if level >= "L2":
-        _require_artifact_identity(metadata, "dedup_reference_pool_artifact_id")
+        for field in (
+            "dedup_reference_pool_artifact_id",
+            "dedup_evidence_artifact_id",
+            "dedup_result_artifact_id",
+            "decontamination_evidence_artifact_id",
+        ):
+            _require_artifact_identity(metadata, field)
     if level >= "L3":
-        for field in ("quality_policy_artifact_id", "domain_mapping_artifact_id"):
+        for field in (
+            "l2_parent_artifact_id",
+            "quality_policy_artifact_id",
+            "domain_mapping_artifact_id",
+            "quality_attributes_artifact_id",
+            "domain_attributes_artifact_id",
+        ):
             _require_artifact_identity(metadata, field)
         representation = metadata.get("representation", "text")
         if representation not in L3_REPRESENTATIONS:
@@ -167,6 +179,7 @@ def _validate_level_evidence(metadata: dict[str, Any], level: str) -> None:
     if level == "L4":
         assert_level(level, metadata.get("data_types", []))
         _require_artifact_identity(metadata, "specialized_validation_artifact_id")
+        _require_artifact_identity(metadata, "l3_parent_artifact_id")
 
 
 def validate_level_metadata(metadata: dict[str, Any]) -> None:

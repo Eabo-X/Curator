@@ -84,6 +84,12 @@ def resolve_l1_inputs(
         ref = store.resolve(artifact_id)
         manifest = store.verify(ref)
         validate_level_metadata(manifest["metadata"])
+        if manifest["metadata"]["level"] == "L2":
+            from .boundaries import PUBLICATION_SCHEMA_VERSION
+
+            if manifest["metadata"].get("publication_schema_version") != PUBLICATION_SCHEMA_VERSION:
+                msg = "A reference L2 must have passed the current publication gates; preserve and reprocess legacy artifacts"
+                raise ContractError(msg)
         paths = sorted((store.root / ref.relative_path / "data").glob("*.parquet"))
         if manifest["metadata"].get("level") not in allowed_levels or not paths:
             msg = f"Use a sealed normalized L1 under schema {LEVEL_SCHEMA_VERSION}, not L0 raw files or a later level"

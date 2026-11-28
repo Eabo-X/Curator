@@ -7,6 +7,8 @@
 
 先完成与你的任务对应的路线。**逐步参数定义与默认值集中见 [PARAMETERS.md](PARAMETERS.md)，可执行语义配置集中见 [marin-profiles.json](configs/marin-profiles.json)**；质量和 Mix 的共用参考在本文末尾。需要新增代码时，使用第二类贡献路线的接口与验证规范。
 
+**逐层操作必读：[L0–L4 标签、真实证据和验收边界](LAYERS.md)**。其中逐层区分数据集 metadata 与逐条 Parquet 标签，定义 L3 的 score/bucket/cluster/domain、两种 representation，以及 L4 的专项报告和停止条件。
+
 本项目以 NVIDIA NeMo Curator 的组件与执行器为基础，Marin 提供去重、去污和聚类标准，CLIMB 提供 Data Mix 结构。`curator_pretrain` 是项目的配方、追踪与必要适配层；正式计算通过 NeMo Stage 编排。
 
 ## 开始前：管线、运行条件与执行边界
@@ -26,6 +28,8 @@
 | **L4 · Specialized high quality** | 原先 L3 所指的高质量 synthetic / long-context / reasoning / agentic 数据，有独立专项验收证据 | 不是高分桶自动升级；仍须满足上游处理条件 |
 
 质量评分与聚类的中间结果保存为 **attributes 产物**，引用同一 L2，不授予 `level`，不把“已评分但未聚类”写成 L2。两项都齐备后才与正文合成 L3。模型、tokenizer、质量桶、域编号和训练准入状态分别记录。
+
+文件提交、方法效果验收和正式训练准入是三个边界。当前版本提交器会核验真实上游产物、完整 cohort、政策/报告内容；`_SUCCESS` 不代表 Proxy 已通过。训练准入执行器尚待接通，任何层级都不能手动设 `eligible_for_training=true`。当前实际 eval、Linux/GPU 集成和后续执行器仍待完成，不能将整个流程标为“全部验收”。
 
 **正式训练分词从联合 L3 开始。L3 同时保留未 tokenized 的 `representation=text` 正文版，以及从它派生的 `representation=tokenized` Qwen token 表版。** 两份均用 Parquet，后者指向前者的固定产物 ID，保留同一文档、评分和域，不因分词升级为 L4。为质量 percentile 临时计算 Qwen 长度，只产生未分级的计数属性，不提前发布训练 tokenized 语料。
 
@@ -145,6 +149,8 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
 相对路径按配置文件所在目录解析；为跨机器交接减少歧义，优先使用实际绝对路径。
 
 **标签选择规则如下，数据贡献者在填写配置时就应完成判断。**
+
+每一层的必填标签、定义、系统生成字段和缺失时的停止行为见 [LAYERS.md](LAYERS.md)。下面是配置时的概览；L3 的原始评分、桶和域不是来源贡献者预先填写的质量声明，而是对应执行器生成、与政策报告核对的结果。
 
 | 字段或标签 | 定义 | 如何选择 |
 | --- | --- | --- |
@@ -430,7 +436,7 @@ python -m curator_pretrain validation-plan --kind cleaning
 
 新 Scorer 应输出原始分数、分数方向、模型版本和错误状态，不直接删除记录。Filter 应另外保存完整 `rejected` 与逐条 `decisions`。Split/Merge/packing 应保存全部父记录及字符／token 区间。
 
-合成 L3 的正文表至少包含质量结果与 `domain_id`；后者是固定 20 域映射中的非空字符串身份。单评分器可用 `quality_score` 保存有限数值分数；多评分器可将各路原始分数完整保存在属性产物，在正文保存非负整数 `quality_bucket`，其范围由冻结 percentile 政策决定，不强造一个混合原始分数。L2 不能带 `quality_score`、`quality_bucket`、`domain_id`、`cluster_id` 或 `embedding` 这些项目评分/聚类结果列；源数据自带的同名内容仍在原始 payload 中保留。
+合成 L3 的正文表包含每路原始分数、`quality_bucket`、`cluster_id` 与 `domain_id`；原始分数列名由政策的 `score_field` 明确指定，单模型通常为 `quality_score`。多模型分别按冻结政策分桶再融合，不强造混合原始分数。`domain_id` 是固定 20 域映射中的字符串身份，`cluster_id` 是合并前细簇整数，不能混用。正文与属性结果逐条核对，完整字段和定义见 [LAYERS.md](LAYERS.md)。L2 不能带 `quality_score`、`quality_bucket`、`domain_id`、`cluster_id` 或 `embedding` 这些项目评分/聚类结果列；源数据自带的同名内容仍在原始 payload 中保留。
 
 <a id="component-interfaces"></a>
 
@@ -516,8 +522,9 @@ Linux 环境中，使用简短调用 `pipeline.add_stage(component)` 将实例�
 | `errors` | 错误记录、原始字节或可回溯引用及原因 | Parquet |
 | `decisions` | 逐条保留／排除／错误决定及 reason code | Parquet |
 | `lineage` | 输入产物／记录到输出产物／记录的关系 | Parquet |
+| `reports` | 质量政策切点、20 域映射、预注册验收条件、逐 seed 指标与检查结果 | Parquet |
 
-正文快照默认 `artifact_kind="corpus"`。L3 准备阶段的评分/聚类结果使用 `artifact_kind="attributes"`，主结果在 `attributes` 通道，按 `trace_record_id` 关联输入 L2；不复制带属性的新正文，不授予 `level`，不创建伪 L2。`input_level="L2"` 和 `target_level="L3"` 声明该准备过程的边界；`processing_state` 是当前属性计算状态的非空说明字符串，例如 `quality_scored_pending_clustering`。这类属性产物同样提交 manifest、输入依赖和 Parquet 校验和；当前模型/聚类执行器仍待接入。
+正文快照默认 `artifact_kind="corpus"`。L3 准备阶段使用 `artifact_kind="attributes"`，`attribute_kind="quality"` 或 `"domains"`；主结果在 `attributes` 通道，按 `trace_record_id` 关联 `l2_parent_artifact_id` 对应的冻结 L2。不授予 `level`，不创建伪 L2。`input_level="L2"` 和 `target_level="L3"` 声明准备边界；`processing_state="partial"` 可保存部分属性，`"completed"` 必须覆盖完整 L2。评分属性已完成但聚类尚未完成时，L2 正文仍不升级。属性需实际消费自己的政策/映射产物，详见 [LAYERS.md](LAYERS.md)；当前模型/聚类执行器仍待接入。
 
 提交正文产物时，以下字段定义必要的层级证据；提交校验不替代实际算法运行及其报告：
 
@@ -537,6 +544,10 @@ Linux 环境中，使用简短调用 `pipeline.add_stage(component)` 将实例�
 | `add_special_tokens / append_eod / eod_token_id` | 分词时实际采用的特殊 token 与文档结束策略；tokenized manifest 固定这些值，开启 EOD 时逐条核对末 token。 |
 | `specialized_validation_status` | 专项高质量验收状态；L4 须为 `passed`。 |
 | `specialized_validation_artifact_id` | 该专项验收报告的版本化产物 ID；L4 必填，同时 metadata 与每条正文均须有合格的专项 `data_types`。 |
+
+上述引用必须解析为已提交且实际消费的产物；不能只检查字符串已填写。L2 还需 `dedup_evidence_artifact_id/dedup_result_artifact_id/decontamination_evidence_artifact_id`；L3 还需同一 `l2_parent_artifact_id`、完整 `quality_attributes_artifact_id/domain_attributes_artifact_id`；L4 还需实际受验 `l3_parent_artifact_id`。这些字段的逐层检查及政策/验收报告接口详见 [LAYERS.md](LAYERS.md)。
+
+处理指纹同时绑定输入数据内容和输入 manifest SHA-256；即使数据表字节相同，模型、域映射、验收或其他 metadata 改变也不能被当成同一输入契约复用。当前层级语义为 `2.0`、提交检查为 `1.0`；旧产物保留原样，不通过修改旧 manifest 补成新验收。
 
 这些状态不是数据贡献者自行提高标签的快捷方式。未来对应 Workflow 应在真实计算、校验和证据固定后填写；目前尚未接通的执行器继续等待，不通过手工 metadata 宣称完成。
 
@@ -592,6 +603,7 @@ NeMo 原生 `DocumentBatch`、文本 Reader/Writer 和去重算法没有项目�
 | [tracking.py](curator_pretrain/tracking.py)、[source_adapter.py](curator_pretrain/source_adapter.py) | 原始快照标 L0；normalize 写 L1 和语义版本；单纯清洗仍保持 L1。 |
 | [pipeline.py](curator_pretrain/pipeline.py)、[reference_pipeline.py](curator_pretrain/reference_pipeline.py) | 正式/参考入口的停止点与实际产物等级，避免参考去重或清洗提前升级。 |
 | [artifacts.py](curator_pretrain/artifacts.py) | 提交时校验正文等级与记录一致、状态门槛、L2 无评分聚类列、L3 同时有分数与域、独立属性产物。 |
+| [boundaries.py](curator_pretrain/boundaries.py)、[reports.py](curator_pretrain/reports.py) | 实际消费的去重/去污依赖、同一完整 L2 cohort、真实政策/20 域映射、协议/逐 seed 结果与 L4 对应关系；不是只核对报告 ID。 |
 | [inputs.py](curator_pretrain/inputs.py) | `--from-l1` 校验当前语义的 L1；原始 L0 只能走 `--from-l0` normalize。参考 Pool 可为未评分 L1/L2。 |
 | [validation.py](curator_pretrain/validation.py)、[cli.py](curator_pretrain/cli.py) | 计划中报告层级边界；CLI 区分 ingest/normalize/clean/dedup/decontam，并报告 eval 目录与真实材料状态。 |
 
@@ -620,6 +632,38 @@ NeMo 原生 `DocumentBatch`、文本 Reader/Writer 和去重算法没有项目�
 去污以 13 个 whitespace words、双换行段、0.5 overlap、普通分支至少 2 个不同特征为基线。短整条记录、单特征及整条 fallback 由完整 pinned 内核处理。污染标记来自致因命中集合，不能仅用 max overlap。公共特征使用文档频率 DF，在一篇文档内计一次，并同时从 overlap 分子、分母中排除。生产参考 Bloom 容量是 50000000 个特征、单特征 FPR 为 1e-9，不能误用辅助函数的 1000000 默认值。
 
 输出保留全部命中正文、逐条决定、公共特征证据和 hash→target/eval ID 的 Parquet 索引；不是只保留每 shard 8 条样例。每条必需 eval 还必须产生可匹配特征并能自匹配，否则停止并要求修正提取策略。Bloom 缓存也用 Parquet binary 列保存。Literal 共享片段、误报/漏报与真实注入审计仍属验收内容，Bloom 结果不代替这些检查。
+
+### Marin Dedup：误删和漏检的反面案例
+
+以下提醒用于审查当前基线及设计验证集。表中的 A/B/C 是文档代号，不是评分等级；containment 是成员 distinct word 3-gram 被代表包含的比例。来源例外只通过具名 profile 声明，原始正文与排除证据必须保存。
+
+| 反面案例 | 原因与可能结果 | 贡献者必须检查 |
+| --- | --- | --- |
+| A 与 B、B 与 C 命中同一个候选连通分量，但 A 与 C 不满足核验 | 候选关系可传递，最终可删除关系不能直接传递；整簇只留一篇会误删。 | 保留 candidate→核验→代表→决定证据；链式样例确认非重复成员仍生存，不用 CC 代替 containment。 |
+| 法条、代码或题目共享大量模板，只改一个否定词、数值、答案或调用参数 | 3-gram containment 可能仍超过 0.75，语义关键差异被删；`novel_tokens` 只是诊断，不是自动保护门槛。 | 对 specialized/code/math 分层审计误删。确需保留 fuzzy 时提交 profile 和证据；exact、decontam 继续执行，不能因 L4 自动豁免。 |
+| 两篇长文前 500000 字符一致，后文包含不同推理或长上下文 | MinHash 只看截断前缀；核验也最多看每篇前 8388608 字符，独有尾部可能不参与最终判断。 | 原正文虽完整保存，仍可能整篇被排除；长文需专门审计尾部价值，修改视图必须作为新方法验证。 |
+| 中文长串没有空白，或有效文本不足 3 个 whitespace words | Marin 对不足 n 个词的非空文本使用整条 casefold 文本作为单一 shingle；近似内容只要有字面变化就可能不相等，不具备通常滑窗的部分重合。 | 保留该短文本 fallback，并做语种/长度分层召回；不要误说成空集合，也不要把 Qwen BPE 数当作 word 数。 |
+| 仅改写、同义替换或有限 LSH/posting 候选未覆盖某个相似文档 | MinHash/LSH 是候选召回，稀有探针和候选上限也会漏检；exact 不承担近重复检测。 | 审计漏检及候选召回；不能把“未标记重复”解释成无任何重复。 |
+| 候选大簇超过本适配的物化/核验边界 | 上游有采样、拆分与分批流程，当前项目尚未迁完。 | 当前直接停止，不静默抽样后发布“全量已去重”；先完成生产集成再扩大规模。 |
+
+规则依据：[Marin 核验内核](https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/lib/marin/src/marin/processing/classification/deduplication/cluster_verify.py)、[簇处理](https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/lib/marin/src/marin/processing/classification/deduplication/cluster_dedup.py)。这些限制不通过悄悄改变基线参数修复；改进使用新 profile/组件版本并完成验证。
+
+### Marin Decontam：不能把未命中等同于没有污染
+
+Marin 的[去污测试](https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/tests/datakit/test_decon.py) 将大小写、标点、长段稀释、改写及词序变化列为严格 xfail 的已知限制。那些测试为隔离现象使用 n=4 或 n=8；**生产基线仍是 n=13，不得从测试参数抄成默认值。** 下表解释机制，不声称每次改一个标点都必然漏检。
+
+| 反面案例 | 原因与可能结果 | 贡献者必须检查 |
+| --- | --- | --- |
+| eval 与训练只有大小写不同 | 去污哈希大小写敏感，与 dedup 的 casefold 视图不同，可能漏检。 | 注入大小写变体，记录召回；增加 casefold 视图属于新方法，不能自动改基线。 |
+| 标点变化破坏全部可用窗口，例如仅有一个 13-word 特征且末词标点改变 | 标点属于 token 内容，特征不同；长文本若仍有其他匹配窗口则未必漏检。 | 测试短记录、答案包装、标点变体；保留完整输入及特征证据。 |
+| 短 eval 原文埋在很长的单个双换行段中 | 命中比例被其他 n-gram 稀释到 0.5 以下；整条短记录 exact 兜底不等于任意子串匹配。 | 注入长段包裹与不同分隔格式；长上下文场景单独报告漏检。 |
+| 同义改写、翻译或词序置换 | literal n-gram 不保证识别语义等价泄漏。 | 准备语义变体审计；当前通过只能说明已声明 literal 机制，不宣称语义去污完成。 |
+| 只提取答案字母、一个数字或纯数字列表 | 不含字母的特征被过滤，过短记录也可能无可用特征。 | 修正 extraction policy，包含完整题干/上下文；每个必需 eval 需自匹配，否则停止建索引，不能静默跳过。 |
+| 完整记录恰好只有一个有效特征 | 简化成永远要求“两种命中特征”会漏掉上游专门处理的整条例外。 | 保留完整 pinned 内核；验证短 exact、单特征、普通多特征等各分支。 |
+| 通用指令、模板或引用片段与 eval 重合 | literal 共享片段不必然意味着有实际 benchmark 泄漏，可能误删。 | 审查致因 hash 和 eval 记录，区分共享模板与题干；公共 DF 排除在两端一致并留存 drop set，记录因此损失的召回。 |
+| 以 Bloom 的 1e-9 声称文档误报率也是 1e-9 | 该值针对单个未收录特征，不是整篇文档、整套 eval 或误删的保证。 | 用实际正例注入、难负例及人工命中审计测量各机制 precision/recall，不能用概率参数代替实验结果。 |
+
+实际 eval 未到时，可以先验证内核机制与上述合成边界；真实覆盖率、误删率、每个 benchmark 的召回和正式 L2 验收全部继续等待。
 
 ### 质量评分与 percentile
 
