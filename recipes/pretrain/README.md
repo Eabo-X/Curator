@@ -1,6 +1,6 @@
 # 预训练数据主流程与验证规范
 
-本目录是 `neuralands/Curator` fork 的项目改造入口。目标是把 NVIDIA NeMo Curator 的处理组件，Marin 的去重、去污、聚类与追踪机制，以及 CLIMB 的配比搜索，组织成可追溯、可复验的预训练数据管线。
+本目录是个人 fork `Eabo-X/Curator` 的项目改造入口，其上游为 `neuralands/Curator`。目标是把 NVIDIA NeMo Curator 的处理组件，Marin 的去重、去污、聚类与追踪机制，以及 CLIMB 的配比搜索，组织成可追溯、可复验的预训练数据管线。
 
 **目前的可执行版本覆盖有规模上限的本地 JSONL/Parquet 接入、清洗、精确去重标记、Marin 原生 MinHash 适配、候选聚合、包含率核验和去重预览。正式去污染、模型评分、20 域训练及 Qwen Proxy 训练的分布式适配仍待完成。** `plan` 会展示真实实现边界；`run` 不会伪造后续阶段成功。
 
@@ -41,6 +41,8 @@
 
 Curator 的完整执行环境是 Linux/CUDA/Ray。项目有界协调器不导入 `nemo_curator`，可独立验证 CPU 数据契约；它不能证明 Linux/GPU 分布式集成已经可用。
 
+本 recipe 使用 Python 3.12/3.13；上游允许的 Python 3.11 环境不能直接安装本 recipe。生产执行使用当前 Git checkout 的 editable 安装，以便保存实际源码、提交和补丁；普通 wheel 安装不支持启动协调器。项目依赖的 PyArrow 固定在 `>=23,<24`，与 Curator 的 RAPIDS 上限一致；不要为了安装 recipe 升级到 PyArrow 24 或更高版本。
+
 在项目已有环境安装本目录，不改变上游完整 CUDA 依赖：
 
 ```bash
@@ -52,7 +54,11 @@ python -m curator_pretrain validation-plan --kind new_data
 
 安装前遵守仓库 `AGENTS.md` 的环境规则。开发验证使用仓库外的临时环境，结束后清理；生产数据、模型、checkpoint 和验证输出也存放在源码仓库外。
 
+若用 `uv sync` 管理上游环境，先完成 sync，再安装此独立 recipe；重新 sync 可能移除这个未登记在根 lockfile 中的附加包，届时需重新安装。已按根 `uv.lock` 准备好依赖时，可用 `python -m pip install --no-deps -e recipes/pretrain`，保留现有依赖版本。
+
 复制 `configs/main.json` 到工作配置目录，替换来源、实际文件、来源 revision 和存储根目录。`/mnt/shared/public/pretrain-data` 目前只是候选挂载路径，使用前确认实际挂载及读写语义。未知 revision 用 `null` 明确保留，不编造版本。
+
+来源文件、tracking root 和 Eval Manifest 的相对路径均以配置文件所在目录解析，与启动目录无关。未知顶层或分区配置键、重复物理文件、无效类型和非正整数的有界容量均拒绝；尚待实现的质量/域/训练配置只用于计划，不会因字段存在就触发执行。
 
 ```bash
 python -m curator_pretrain run --config /path/to/main.json --until exact
@@ -76,23 +82,9 @@ python -m curator_pretrain run --config /path/to/main.json --until verify
 
 ## 3. Main pipeline
 
-```mermaid
-flowchart TD
-  A["① Raw snapshot / Adapter / Normalize"] --> B["② Clean"]
-  B --> C["Exact marks"] --> D["Character MinHash + LSH"]
-  D --> E["Candidate components"] --> F["Word containment verification"]
-  F --> G["Decontamination — eval_pending"]
-  G --> H["Detection flags + source policies → final selection"]
-  H --> I["③ Nemotron-CC or CLIMB scoring"]
-  I --> J["Qwen-token-weighted percentile buckets"]
-  J --> K["④ Marin clustering → 20 domains → Qwen bin/idx"]
-  K --> L["CLIMB mixture sampling"] --> M["Proxy training"]
-  M --> N["Evaluation"] --> O["Predictor / selection"]
-  O --> M
-  O --> P["Frozen training package"]
-  A -."same input snapshot".-> V["Parallel method / new-data validation"]
-  V -."approved recipe → new full run".-> B
-```
+![Main pipeline：四阶段主流程、并行清洗方法验收与共享 SSD 产物追踪](assets/main-pipeline.png)
+
+原图保留 3840 × 4576 分辨率，可点击查看。图中的 Olmix 增量扩展暂不纳入当前范围；阶段②的去重、去污以本文固定的 Marin 标准为准；所有依赖正式 eval 集的步骤保持 `eval_pending`，等待评测集提供后执行。
 
 箭头表示逻辑依赖。检测属性固定到明确的输入快照，逐步保留；最终决定合并全部标记和政策。当前 `dedup_preview` 只供去重审计，明确标记 `eval_pending` 和 `eligible_for_training=false`，不是完成去污的训练 Pool。
 
@@ -106,7 +98,7 @@ flowchart TD
 | 业务记录身份 | 本项目实现 | 同内容的不同来源/不同行仍有不同 `trace_record_id`；内容 ID 单独存放 |
 | 语言、类型 | Curator 有语言识别组件 | 当前读取来源显式配置；自动语言识别、领域专用 Adapter 待接 |
 
-JSONL 定位保留文件次序、原始行号和字节偏移；Parquet 定位保留 row group 和组内行号。无法解析、非对象或缺少正文的记录进入独立错误通道，不能静默丢弃。
+JSONL 定位保留文件次序、原始行号和字节偏移；Parquet 定位保留 row group 和组内行号。无法解析、非对象、缺少正文，或正文/原始 ID 含不可编码 Unicode 的记录进入独立错误通道，不能静默丢弃。原始字段在 `source_payload_json` 中以可逆 JSON 转义保存，元数据中的异常转义不会中断其他合法记录；原始文件字节始终完整保留。
 
 ### 3.2 阶段二：清洗、Marin 去重和去污
 
@@ -278,7 +270,9 @@ tracking_root/
 
 `TrackedParquetShardWriter` 是真实的 `ProcessingStage[DocumentBatch, FileGroupTask]`，使用 Curator 的 `DocumentBatch.to_pyarrow()`，不修改框架 task_id。每个 worker 为本次 attempt 写独立 Parquet 和 receipt，完整保护 trace 列，输出 `project_fragment_receipt` 元数据。worker 不发布正式 artifact。
 
-Linux 管线集成时，在协调器分配 application/attempt 后，把该 Stage 放在需要留存的逻辑操作出口。协调器使用 `adopt_fragments(snapshot, receipts, expected_task_ids)` 收集结果，再调用 `snapshot.commit(...)`。`expected_task_ids` 必须来自执行前的任务计划；不能用实际返回任务集合代替，丢分片时必须失败。重复 task receipt、跨 attempt、错误输入及文件校验不符都拒绝提交。
+Linux 管线集成时，在协调器分配 application/attempt 后，把该 Stage 放在需要留存的逻辑操作出口。协调器使用 `adopt_fragments(snapshot, receipts, expected_task_ids)` 收集结果，再调用 `snapshot.commit(...)`。`expected_task_ids` 必须来自执行前的任务计划；不能用实际返回任务集合代替，丢分片时必须失败。重复 task receipt、跨 attempt、跨分片重复业务 ID、不存在的父记录、错误输入及文件校验不符都拒绝提交。
+
+正文快照保留所有记录中出现的字段，缺失可选值写为 null；核心文本/来源列使用固定 Arrow 类型，避免某个来源全为 null 时产生不兼容的 null schema。受保护的追踪列必须为非空字符串，level 必须在 L1/L2/L3 中。自动分片采集仅适用于输入 `data` 中已有业务 ID 的透传记录；分裂或新生成的 ID 需由对应 Stage 显式写 lineage。当前父记录/输出唯一性核验使用内存集合，海量分布式执行需换成分片 join/唯一性核验后再验收。
 
 这条接口已实现分片协议；Linux Ray/Xenna 的实际运行仍待集成验证。它只自动记录逐记录透传关系。过滤、去重、Split/Merge 的决定与多父关系仍要在对应 Stage 内明确采集，并把 rejected/errors/decisions 通道一并物化，不能靠 Writer 猜测。
 
@@ -309,6 +303,22 @@ Linux 管线集成时，在协调器分配 application/attempt 后，把该 Stag
 2026-11-28 的临时 CPU 检查共 29 项通过，覆盖真实 JSONL/Parquet、原始行位置、历史不可覆盖、主动重跑与恢复、失败尝试、同应用并发提交、分片遗漏/重复/篡改、逐条回溯、Marin 包含率及来源豁免、Qwen token 权重分桶、20 域权重/曝光、eval 等待及 sealed manifest 字节校验。CLI 的 plan 与 validation-plan 输出检查通过，仓库提交前 hooks 通过。
 
 这些检查使用临时构造的数据，不是正式评测。临时脚本、输入、结果、依赖和缓存按要求保留在仓库外并在检查结束后清理；未向仓库添加测试文件。Linux/Ray/Xenna 实际 Stage 执行、实际共享挂载、原生 MinHash 后端及模型/GPU/正式 eval 均未完成验证。缺少原生后端的拒绝行为已检查，不能据此宣称 MinHash golden vectors 已运行通过。
+
+### 兼容性复查（2026-11-28）
+
+本轮另有 42 项临时 CPU 检查通过，覆盖复现用例以及真实 JSONL/Parquet 多来源接入、异常 Unicode 隔离、清洗、精确标记、回溯、重跑/恢复、有效分片与空分片、篡改拒绝、质量内核、20 域候选和 eval 等待。已修复以下接口边界：
+
+| 问题 | 修复后的行为 |
+| --- | --- |
+| recipe 的 PyArrow 没有上限，可能升级到 Curator RAPIDS 不支持的版本 | 对齐 `>=23,<24`；保留独立安装及 Python 3.12/3.13 要求 |
+| 从第一行推断表结构会丢掉后续记录才出现的字段；全 null 来源列类型不稳定 | 对全部记录取字段并集，核心列固定 Arrow 类型，验证非空追踪列 |
+| JSON 中的非法 Unicode 转义会中断整次接入 | 正文/ID 异常逐记录隔离，其余原始字段可逆转义保存 |
+| 任务 ID 不重复仍可能重复发布同一业务记录，或生成不存在的父记录关系 | 收集器检查跨分片业务 ID 唯一性和父输入中的 ID 存在性；文本 Writer 必须保留正文 |
+| 相对路径受启动目录影响，部分分区参数拼错或类型错误未被拒绝 | 路径固定到配置目录；未知参数、无效容量与 MinHash 原生整数参数明确报错 |
+| 质量分桶可接受矩阵分数或非整数桶号 | 限定一维分数及非负整数桶号，错误输入不能进入后续采样 |
+| 超大输入在容量检查前就可能开始全量哈希；非源码安装缺乏明确失败提示 | 先检查物理大小；协调器先验证 editable Git checkout |
+
+本轮只改项目 recipe、文档和指定图片的大小检查例外，未改 Curator 核心执行器或根依赖锁。已对照当前 `ProcessingStage`、`DocumentBatch.to_pyarrow()` 和 `FileGroupTask` 的源码接口；Linux worker、Ray/Xenna 和 CUDA 的实际执行仍待验证。正式去污、评分模型、20 域训练/分配、Qwen 训练、评测和 Predictor 驱动仍按上文标记等待或待集成。
 
 ## 11. 参考资料
 

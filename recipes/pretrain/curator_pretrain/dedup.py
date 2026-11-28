@@ -48,12 +48,16 @@ class MinHashParams:
     text_cap_chars: int = 500_000
 
     def __post_init__(self) -> None:
+        if any(not isinstance(value, int) or isinstance(value, bool) for value in self.__dict__.values()):
+            msg = "Native MinHash parameters must be integers"
+            raise ContractError(msg)
         if (
             self.ngram_size < 1
             or self.num_perms < 1
             or self.num_bands < 1
             or self.num_perms % self.num_bands
             or self.text_cap_chars < 1
+            or not 0 <= self.seed < 2**64
         ):
             msg = "Invalid character MinHash parameters"
             raise ContractError(msg)
@@ -145,7 +149,7 @@ def minhash_attributes(rows: list[dict[str, Any]], params: MinHashParams) -> lis
 
 def cluster_candidates(rows: list[dict[str, Any]], signatures: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_id = {row["trace_record_id"]: row for row in signatures}
-    if len(by_id) != len(rows) or set(by_id) != {r["trace_record_id"] for r in rows}:
+    if len(signatures) != len(rows) or len(by_id) != len(rows) or set(by_id) != {r["trace_record_id"] for r in rows}:
         msg = "MinHash attributes must cover every distinct business record"
         raise ContractError(msg)
     buckets = [by_id[row["trace_record_id"]]["lsh_buckets_uint64"] for row in rows]

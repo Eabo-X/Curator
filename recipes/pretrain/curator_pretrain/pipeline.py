@@ -32,9 +32,94 @@ if TYPE_CHECKING:
 RECIPE_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY = RECIPE_DIR.parents[1]
 MAX_BOUNDED_RECORDS = 100_000
+SECTION_KEYS = {
+    "limits": {"max_records", "max_input_bytes"},
+    "dedup": {"reference_commit", "max_whitespace_run_chars", "minhash", "verification"},
+    "quality": {
+        "profile",
+        "alternative_profile",
+        "bucket_method",
+        "percentiles",
+        "reference_pool_artifact_id",
+        "scoring_model_revisions",
+        "tokenizer_id",
+        "tokenizer_revision",
+    },
+    "domains": {"method", "fine_clusters", "semantic_domains", "embedding_model_revision", "mapping_artifact_id"},
+    "mix": {
+        "structure",
+        "initialization",
+        "base_checkpoint",
+        "base_checkpoint_revision",
+        "effective_token_budget",
+        "seed",
+        "maximum_exposure",
+    },
+}
 
 
-def load_config(path: Path, *, check_files: bool = True) -> dict[str, Any]:  # noqa: C901,PLR0912
+def _bounds(config: dict[str, Any]) -> tuple[int, int]:
+    limits = config.get("limits", {})
+    records, size = limits.get("max_records", 5000), limits.get("max_input_bytes", 67_108_864)
+    if (
+        not isinstance(records, int)
+        or isinstance(records, bool)
+        or not 1 <= records <= MAX_BOUNDED_RECORDS
+        or not isinstance(size, int)
+        or isinstance(size, bool)
+        or size < 1
+    ):
+        msg = "Bounded limits require max_records between 1 and 100000 and positive integer max_input_bytes"
+        raise ContractError(msg)
+    return records, size
+
+
+def _validate_sections(config: dict[str, Any]) -> None:
+    for name, keys in SECTION_KEYS.items():
+        section = config.get(name, {})
+        if not isinstance(section, dict) or set(section) - keys:
+            msg = f"Unknown or invalid settings in {name!r}; unsupported settings cannot be silently ignored"
+            raise ContractError(msg)
+    _bounds(config)
+
+
+def _config_path(value: str, folder: Path, *, strict: bool = False) -> str:
+    if not isinstance(value, str) or not value:
+        msg = "Configured paths must be nonempty strings"
+        raise ContractError(msg)
+    return str((folder / Path(value).expanduser()).resolve(strict=strict))
+
+
+def _source_paths(source: dict[str, Any], folder: Path, physical_files: set[Path], *, check_files: bool) -> None:
+    source["files"] = [_config_path(name, folder, strict=check_files) for name in source["files"]]
+    for filename in source["files"]:
+        resolved = Path(filename)
+        if resolved in physical_files:
+            msg = "One physical input file is registered more than once"
+            raise ContractError(msg)
+        physical_files.add(resolved)
+        if resolved.suffix not in {".jsonl", ".parquet"}:
+            msg = "The bounded reader supports .jsonl and .parquet; use a Curator extraction adapter otherwise"
+            raise ContractError(msg)
+        if check_files and not resolved.is_file():
+            msg = f"Input is not a regular file: {resolved}"
+            raise ContractError(msg)
+
+
+def _source_metadata(source: dict[str, Any]) -> None:
+    for name in ("revision", "language", "id_field", "upstream_level"):
+        value = source.get(name)
+        if value is not None and (not isinstance(value, str) or not value):
+            msg = f"Source {name!r} must be a nonempty string or null"
+            raise ContractError(msg)
+    if not isinstance(source.get("text_field", "text"), str) or not source.get("text_field", "text"):
+        msg = "text_field must name a nonempty source column"
+        raise ContractError(msg)
+    assert_level("L1", source.get("data_types", ["other"]))
+
+
+def load_config(path: Path, *, check_files: bool = True) -> dict[str, Any]:  # noqa: C901
+    path = path.resolve(strict=True)
     config = json.loads(path.read_text(encoding="utf-8"))
     allowed = {
         "schema_version",
@@ -47,11 +132,18 @@ def load_config(path: Path, *, check_files: bool = True) -> dict[str, Any]:  # n
         "domains",
         "mix",
     }
-    if set(config) - allowed or config.get("schema_version") != "1.0":
+    if not isinstance(config, dict) or set(config) - allowed or config.get("schema_version") != "1.0":
         msg = "Unknown configuration keys or schema_version"
         raise ContractError(msg)
     if not config.get("tracking_root") or not config.get("sources"):
         msg = "tracking_root and a non-empty source list are required"
+        raise ContractError(msg)
+    _validate_sections(config)
+    config["tracking_root"] = _config_path(config["tracking_root"], path.parent)
+    if config.get("eval_manifest") is not None:
+        config["eval_manifest"] = _config_path(config["eval_manifest"], path.parent)
+    if not isinstance(config["sources"], list):
+        msg = "sources must be a list"
         raise ContractError(msg)
     names, physical_files = set(), set()
     for source in config["sources"]:
@@ -65,34 +157,32 @@ def load_config(path: Path, *, check_files: bool = True) -> dict[str, Any]:  # n
             "data_types",
             "upstream_level",
         }
-        if set(source) - source_allowed or not source.get("source_id") or not source.get("files"):
+        if (
+            not isinstance(source, dict)
+            or set(source) - source_allowed
+            or not isinstance(source.get("source_id"), str)
+            or not source["source_id"]
+            or not isinstance(source.get("files"), list)
+            or not source["files"]
+        ):
             msg = "Invalid source configuration"
             raise ContractError(msg)
         if source["source_id"] in names:
             msg = "Duplicate source_id"
             raise ContractError(msg)
         names.add(source["source_id"])
-        assert_level("L1", source.get("data_types", ["other"]))
-        for filename in source["files"]:
-            resolved = Path(filename).resolve(strict=check_files)
-            if resolved in physical_files:
-                msg = "One physical input file is registered more than once"
-                raise ContractError(msg)
-            physical_files.add(resolved)
-            if resolved.suffix not in {".jsonl", ".parquet"}:
-                msg = "The bounded reader supports .jsonl and .parquet; use a Curator extraction adapter otherwise"
-                raise ContractError(msg)
+        _source_metadata(source)
+        _source_paths(source, path.parent, physical_files, check_files=check_files)
     if config.get("dedup", {}).get("reference_commit", MARIN_COMMIT) != MARIN_COMMIT:
         msg = "This recipe is pinned to a specific Marin reference"
         raise ContractError(msg)
-    allowed_dedup = {"reference_commit", "max_whitespace_run_chars", "minhash", "verification"}
-    if set(config.get("dedup", {})) - allowed_dedup:
-        msg = "Unsupported dedup settings must not be silently ignored"
-        raise ContractError(msg)
     minhash = config.get("dedup", {}).get("minhash", {})
     verification = config.get("dedup", {}).get("verification", {})
-    if set(minhash) - set(MinHashParams.__dataclass_fields__) or set(verification) - set(
-        ClusterDedupParams.model_fields
+    if (
+        not isinstance(minhash, dict)
+        or not isinstance(verification, dict)
+        or set(minhash) - set(MinHashParams.__dataclass_fields__)
+        or set(verification) - set(ClusterDedupParams.model_fields)
     ):
         msg = "Unknown dedup kernel parameter"
         raise ContractError(msg)
@@ -175,7 +265,11 @@ def _lineage(snapshot: Snapshot, input_ref: ArtifactRef, rows: list[dict[str, An
 
 def _merge_attributes(rows: list[dict[str, Any]], attributes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     mapping = {a["trace_record_id"]: a for a in attributes}
-    if len(mapping) != len(rows) or set(mapping) != {r["trace_record_id"] for r in rows}:
+    if (
+        len(attributes) != len(rows)
+        or len(mapping) != len(rows)
+        or set(mapping) != {r["trace_record_id"] for r in rows}
+    ):
         msg = "Attributes are not a complete keyed mapping of the input records"
         raise ContractError(msg)
     return [{**row, **mapping[row["trace_record_id"]]} for row in rows]
@@ -186,15 +280,15 @@ class MainPipeline:
 
     def __init__(self, config: dict[str, Any], *, resume_run_id: str | None = None):
         self.config = config
+        if not (REPOSITORY / ".git").exists():
+            msg = "Run the coordinator from an editable Git checkout so code and source snapshots can be captured"
+            raise ContractError(msg)
         if Path(config["tracking_root"]).resolve().is_relative_to(REPOSITORY):
             msg = "Data, run outputs and checkpoints must be outside the source repository"
             raise ContractError(msg)
+        _validate_sections(config)
+        self.max_records, self.max_input_bytes = _bounds(config)
         self.store = ArtifactStore(config["tracking_root"])
-        self.max_records = config.get("limits", {}).get("max_records", 5000)
-        self.max_input_bytes = config.get("limits", {}).get("max_input_bytes", 67_108_864)
-        if not isinstance(self.max_records, int) or not 1 <= self.max_records <= MAX_BOUNDED_RECORDS:
-            msg = "Bounded coordinator max_records must be between 1 and 100000"
-            raise ContractError(msg)
         if resume_run_id:
             previous = self.store.run_info(resume_run_id)
             code, _, _ = capture_code(REPOSITORY, RECIPE_DIR)
@@ -290,20 +384,28 @@ class MainPipeline:
                     "trace_source_id": source["source_id"],
                     "trace_source_locator": json.dumps(locator, sort_keys=True),
                     "level": "L1",
-                    "source_payload_json": json.dumps(payload, ensure_ascii=False, default=str),
+                    "source_payload_json": json.dumps(payload, ensure_ascii=True, default=str),
                 }
                 text = payload.get(source.get("text_field", "text")) if isinstance(payload, dict) else None
                 if error or not isinstance(text, str):
                     errors.append({**base, "reason_code": error or "missing_or_nonstring_text"})
                     continue
                 original_id = payload.get(source.get("id_field", "id"))
+                original_id = str(original_id) if original_id is not None else None
+                try:
+                    hashed_text = content_id(text)
+                    if original_id is not None:
+                        original_id.encode("utf-8")
+                except UnicodeEncodeError:
+                    errors.append({**base, "reason_code": "invalid_unicode_fields"})
+                    continue
                 rows.append(
                     {
                         **base,
-                        "trace_source_record_id": str(original_id) if original_id is not None else None,
+                        "trace_source_record_id": original_id,
                         "trace_source_revision": source.get("revision"),
                         "text": text,
-                        "trace_content_hash": content_id(text),
+                        "trace_content_hash": hashed_text,
                         "language": source.get("language"),
                         "data_types": source.get("data_types", ["other"]),
                     }
@@ -379,6 +481,10 @@ class MainPipeline:
     def _run(self, until: str) -> dict[str, Any]:  # noqa: C901,PLR0915
         if until not in {"normalize", "exact", "verify"}:
             msg = "The executable boundary is normalize/exact/verify; downstream execution is gated"
+            raise ContractError(msg)
+        input_bytes = sum(Path(name).stat().st_size for source in self.config["sources"] for name in source["files"])
+        if input_bytes > self.max_input_bytes:
+            msg = "Bounded byte limit exceeded; use the distributed deployment path"
             raise ContractError(msg)
         inventories = [_source_inventory(source) for source in self.config["sources"]]
         if sum(item["bytes"] for items in inventories for item in items) > self.max_input_bytes:

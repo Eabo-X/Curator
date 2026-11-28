@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .contracts import (
+    LEVELS,
     PROTECTED_COLUMNS,
     ArtifactRef,
     ContractError,
@@ -30,6 +32,40 @@ from .contracts import (
 )
 
 CHANNELS = frozenset({"data", "attributes", "lineage", "decisions", "rejected", "errors"})
+RECORD_COLUMN_TYPES = {
+    name: pa.string()
+    for name in sorted(
+        PROTECTED_COLUMNS
+        | {
+            "text",
+            "trace_source_record_id",
+            "trace_source_revision",
+            "trace_source_locator",
+            "source_payload_json",
+            "language",
+        }
+    )
+}
+RECORD_COLUMN_TYPES["data_types"] = pa.list_(pa.string())
+
+
+def validate_tracing_columns(table: pa.Table) -> None:
+    if not set(table.column_names).issuperset(PROTECTED_COLUMNS):
+        msg = "A text result cannot discard protected tracing columns"
+        raise ContractError(msg)
+    for name in PROTECTED_COLUMNS:
+        column = table[name]
+        value_type = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+        if (
+            not (pa.types.is_string(value_type) or pa.types.is_large_string(value_type))
+            or column.null_count
+            or pc.any(pc.equal(column, "")).as_py()
+        ):
+            msg = f"Protected tracing column {name!r} needs nonempty string values"
+            raise ContractError(msg)
+    if not set(table["level"].to_pylist()) <= LEVELS:
+        msg = "Record levels must be L1, L2 or L3"
+        raise ContractError(msg)
 
 
 def _json_new(path: Path, value: object) -> None:
@@ -125,17 +161,18 @@ class Snapshot:
         if self._closed or channel not in CHANNELS:
             msg = "Cannot write a closed snapshot or an unknown channel"
             raise ContractError(msg)
-        if channel == "data" and any("text" in row and not set(row) >= PROTECTED_COLUMNS for row in rows):
-            msg = "A text result cannot discard protected tracing columns"
-            raise ContractError(msg)
+        columns = dict.fromkeys(name for row in rows for name in row) if rows else dict(RECORD_COLUMN_TYPES)
+        table = pa.table(
+            {name: pa.array([row.get(name) for row in rows], type=RECORD_COLUMN_TYPES.get(name)) for name in columns}
+        )
+        if channel == "data" and "text" in table.column_names:
+            validate_tracing_columns(table)
         folder = self.work / channel
         folder.mkdir(exist_ok=True)
         part = len(list(folder.glob("*.parquet")))
         path = folder / f"part-{part:06d}.parquet"
         if path.exists():
             raise FileExistsError(path)
-        empty_columns = {name: pa.array([], type=pa.string()) for name in sorted(PROTECTED_COLUMNS | {"text"})}
-        table = pa.Table.from_pylist(rows) if rows else pa.table(empty_columns)
         pq.write_table(table, path, compression="zstd")
         self.counts[channel] = self.counts.get(channel, 0) + table.num_rows
 
@@ -163,9 +200,11 @@ class Snapshot:
             raise ContractError(msg)
         parquet = pq.ParquetFile(source)
         names = set(parquet.schema_arrow.names)
-        if channel == "data" and "text" in names and not names.issuperset(PROTECTED_COLUMNS):
-            msg = "Fragment discards protected tracing columns"
-            raise ContractError(msg)
+        if channel == "data":
+            if "text" not in names:
+                msg = "A text fragment cannot omit its document text"
+                raise ContractError(msg)
+            validate_tracing_columns(parquet.read(columns=sorted(PROTECTED_COLUMNS & names)))
         folder = self.work / channel
         folder.mkdir(exist_ok=True)
         target = folder / f"part-{len(list(folder.glob('*.parquet'))):06d}.parquet"

@@ -23,7 +23,7 @@ class TrackedParquetShardWriter(ProcessingStage[DocumentBatch, FileGroupTask]):
     name: str = "project_tracked_parquet_shard_writer"
 
     def inputs(self) -> tuple[list[str], list[str]]:
-        return ["data"], sorted(PROTECTED_COLUMNS)
+        return ["data"], sorted(PROTECTED_COLUMNS | {"text"})
 
     def outputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []

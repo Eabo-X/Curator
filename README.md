@@ -11,7 +11,7 @@
 
 # NVIDIA NeMo Curator
 
-> **neuralands pretraining pipeline:** See [主流程、追踪与组件验证规范](recipes/pretrain/README.md)
+> **Pretraining pipeline:** See [主流程、追踪与组件验证规范](recipes/pretrain/README.md)
 > for this fork's four-stage data recipe, immutable snapshots, Marin dedup adapters,
 > new-data admission and component validation. Evaluation-dependent execution remains gated.
 

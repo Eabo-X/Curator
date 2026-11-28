@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "curator-pretrain"
 version = "0.1.0"
-description = "Immutable pretraining data recipes for the neuralands Curator fork"
+description = "Immutable pretraining data recipes for the Eabo-X Curator fork"
 requires-python = ">=3.12,<3.14"
-dependencies = ["numpy>=2", "pyarrow>=23", "xxhash>=3.5", "pydantic>=2.8"]
+dependencies = ["numpy>=2", "pyarrow>=23,<24", "xxhash>=3.5", "pydantic>=2.8,<3"]
 
 [project.scripts]
 curator-pretrain = "curator_pretrain.cli:main"

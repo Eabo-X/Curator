@@ -68,7 +68,7 @@ def fit_percentiles(
 
 def assign_buckets(scores: list[float], policy: PercentilePolicy) -> list[int]:
     values = np.asarray(scores, dtype=float)
-    if not np.isfinite(values).all():
+    if values.ndim != 1 or not np.isfinite(values).all():
         msg = "A missing or non-finite score cannot silently enter a quality bucket"
         raise ContractError(msg)
     return np.searchsorted(policy.thresholds, values, side="right").tolist()
@@ -78,7 +78,11 @@ def ensemble_max_buckets(buckets: list[list[int]]) -> list[int]:
     if not buckets or len({len(column) for column in buckets}) != 1:
         msg = "Ensemble columns must be non-empty aligned lists"
         raise ContractError(msg)
-    if any(value < 0 for column in buckets for value in column):
-        msg = "Quality bucket IDs must be nonnegative"
+    if any(
+        not isinstance(value, (int, np.integer)) or isinstance(value, bool) or value < 0
+        for column in buckets
+        for value in column
+    ):
+        msg = "Quality bucket IDs must be nonnegative integers"
         raise ContractError(msg)
     return np.max(np.asarray(buckets), axis=0).tolist()

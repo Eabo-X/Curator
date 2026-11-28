@@ -9,7 +9,6 @@ import sys
 from pathlib import Path
 
 from .artifacts import ArtifactStore
-from .contracts import ContractError
 from .pipeline import MainPipeline, load_config
 from .queries import compare_artifacts, trace_record
 from .validation import CHECKS, main_pipeline_plan, validation_plan
@@ -56,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 result = MainPipeline(config, resume_run_id=args.resume_run_id).run(args.until)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    except (ContractError, FileNotFoundError, KeyError, json.JSONDecodeError) as exc:
+    except (ValueError, FileNotFoundError, KeyError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     return 0

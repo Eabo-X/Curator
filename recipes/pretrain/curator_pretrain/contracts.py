@@ -68,7 +68,13 @@ class ArtifactRef:
 
 
 def assert_level(level: str, data_types: list[str]) -> None:
-    if level not in LEVELS or not set(data_types) <= DATA_TYPES:
+    if (
+        level not in LEVELS
+        or not isinstance(data_types, list)
+        or not data_types
+        or any(not isinstance(value, str) for value in data_types)
+        or not set(data_types) <= DATA_TYPES
+    ):
         msg = "Expected level L1/L2/L3 and declared data_types"
         raise ContractError(msg)
     if level == "L3" and not set(data_types) & {"synthetic", "long_context", "reasoning", "agentic"}:
