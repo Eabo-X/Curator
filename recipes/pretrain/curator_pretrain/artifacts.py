@@ -20,15 +20,19 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .contracts import (
+    L3_ATTRIBUTE_COLUMNS,
+    LEVEL_SCHEMA_VERSION,
     LEVELS,
     PROTECTED_COLUMNS,
     ArtifactRef,
     ContractError,
+    assert_level,
     canonical_json,
     digest,
     file_sha256,
     new_id,
     validate_id,
+    validate_level_metadata,
 )
 
 CHANNELS = frozenset({"data", "attributes", "lineage", "decisions", "rejected", "errors"})
@@ -64,7 +68,10 @@ def validate_tracing_columns(table: pa.Table) -> None:
             msg = f"Protected tracing column {name!r} needs nonempty string values"
             raise ContractError(msg)
     if not set(table["level"].to_pylist()) <= LEVELS:
-        msg = "Record levels must be L1, L2 or L3"
+        msg = "Record levels must be L0-L4"
+        raise ContractError(msg)
+    if not set(table["level_schema_version"].to_pylist()) <= {LEVEL_SCHEMA_VERSION}:
+        msg = "Record data levels use a legacy or unsupported schema"
         raise ContractError(msg)
 
 
@@ -233,14 +240,138 @@ class Snapshot:
             raise ContractError(msg)
         self.counts[channel] = self.counts.get(channel, 0) + parquet.metadata.num_rows
 
+    def _validate_levels(self, metadata: dict[str, Any]) -> None:
+        kind = metadata.get("artifact_kind", "corpus")
+        if kind == "attributes":
+            self._validate_attribute_artifact(metadata)
+            return
+        if kind != "corpus":
+            msg = "An artifact must declare corpus or attributes kind"
+            raise ContractError(msg)
+        validate_level_metadata(metadata)
+        if metadata["level"] == "L0":
+            if not (self.work / "raw").exists() or (self.work / "data").exists():
+                msg = "L0 preserves original files; normalized data belongs to L1"
+                raise ContractError(msg)
+            return
+        paths = sorted((self.work / "data").glob("*.parquet"))
+        if not paths:
+            msg = "L1 and above need a materialized data table, including for empty results"
+            raise ContractError(msg)
+        for path in paths:
+            self._validate_corpus_partition(path, metadata["level"])
+
+    def _validate_corpus_partition(self, path: Path, level: str) -> None:
+        parquet = pq.ParquetFile(path)
+        if level == "L2" and L3_ATTRIBUTE_COLUMNS & set(parquet.schema_arrow.names):
+            msg = "L2 is unscored and unclustered; publish scoring/domain attributes separately and join them into L3"
+            raise ContractError(msg)
+        table = parquet.read(columns=sorted(PROTECTED_COLUMNS & set(parquet.schema_arrow.names)))
+        validate_tracing_columns(table)
+        if not set(table["level"].to_pylist()) <= {level}:
+            msg = "Artifact level and main data record levels must agree"
+            raise ContractError(msg)
+        if level >= "L3":
+            self._validate_scored_domains(parquet)
+        if level == "L4":
+            if "data_types" not in parquet.schema_arrow.names:
+                msg = "Every L4 record needs its specialized data_types"
+                raise ContractError(msg)
+            for data_types in parquet.read(columns=["data_types"])["data_types"].to_pylist():
+                assert_level("L4", data_types)
+
+    @staticmethod
+    def _validate_scored_domains(parquet: pq.ParquetFile) -> None:
+        names = set(parquet.schema_arrow.names)
+        quality_fields = {"quality_score", "quality_bucket"} & names
+        if not quality_fields or "domain_id" not in names:
+            msg = "L3/L4 corpus records require both a quality result (score or bucket) and domain_id"
+            raise ContractError(msg)
+        table = parquet.read(columns=sorted(quality_fields | {"domain_id"}))
+        for field in quality_fields:
+            Snapshot._validate_quality_column(table[field], field)
+        domain = table["domain_id"]
+        domain_type = domain.type.value_type if pa.types.is_dictionary(domain.type) else domain.type
+        if (
+            domain.null_count
+            or not (pa.types.is_string(domain_type) or pa.types.is_large_string(domain_type))
+            or pc.any(pc.equal(domain, "")).as_py()
+        ):
+            msg = "Corpus domain_id must be a nonempty string from the fixed twenty-domain mapping"
+            raise ContractError(msg)
+
+    @staticmethod
+    def _validate_quality_column(score: pa.ChunkedArray, field: str) -> None:
+        if score.null_count or not (pa.types.is_integer(score.type) or pa.types.is_floating(score.type)):
+            msg = f"Corpus {field} must be a non-null finite number"
+            raise ContractError(msg)
+        if pc.any(pc.invert(pc.is_finite(score))).as_py():
+            msg = f"Corpus {field} must be finite"
+            raise ContractError(msg)
+        if field == "quality_bucket" and (not pa.types.is_integer(score.type) or pc.any(pc.less(score, 0)).as_py()):
+            msg = "Corpus quality_bucket must be a nonnegative integer from the frozen percentile policy"
+            raise ContractError(msg)
+
+    def _validate_attribute_artifact(self, metadata: dict[str, Any]) -> None:
+        paths = sorted((self.work / "attributes").glob("*.parquet"))
+        if (
+            metadata.get("level_schema_version") != LEVEL_SCHEMA_VERSION
+            or metadata.get("level") is not None
+            or metadata.get("input_level") != "L2"
+            or metadata.get("target_level") != "L3"
+            or not isinstance(metadata.get("processing_state"), str)
+            or not metadata["processing_state"]
+            or not paths
+            or (self.work / "data").exists()
+            or (self.work / "raw").exists()
+        ):
+            msg = "Scoring/clustering attributes are ungraded L2-to-L3 sidecars, not an L2 corpus"
+            raise ContractError(msg)
+        allowed_ids = self._attribute_parent_ids()
+        seen: set[str] = set()
+        for path in paths:
+            parquet = pq.ParquetFile(path)
+            if "trace_record_id" not in parquet.schema_arrow.names:
+                msg = "An attribute table must be keyed by trace_record_id"
+                raise ContractError(msg)
+            identities = parquet.read(columns=["trace_record_id"])["trace_record_id"]
+            if identities.null_count or not (
+                pa.types.is_string(identities.type) or pa.types.is_large_string(identities.type)
+            ):
+                msg = "Attribute record identities must be non-null strings"
+                raise ContractError(msg)
+            values = identities.to_pylist()
+            distinct = set(values)
+            if "" in distinct or len(distinct) != len(values) or seen & distinct or not distinct <= allowed_ids:
+                msg = "Attribute identities must be unique keys from the declared L2 corpus inputs"
+                raise ContractError(msg)
+            seen.update(distinct)
+
+    def _attribute_parent_ids(self) -> set[str]:
+        identities: set[str] = set()
+        if not self.application.inputs:
+            msg = "L3 preparation attributes must reference the fixed L2 corpus inputs"
+            raise ContractError(msg)
+        for ref in self.application.inputs:
+            metadata = self.store.verify(ref)["metadata"]
+            validate_level_metadata(metadata)
+            if metadata["level"] != "L2":
+                msg = "L3 preparation attributes must reference L2 corpus inputs"
+                raise ContractError(msg)
+            for path in (self.store.root / ref.relative_path / "data").glob("*.parquet"):
+                identities.update(pq.read_table(path, columns=["trace_record_id"])["trace_record_id"].to_pylist())
+        return identities
+
     def commit(self, metadata: dict[str, Any]) -> ArtifactRef:
         if self._closed:
             msg = "Snapshot already committed"
             raise ContractError(msg)
         app = self.application
-        if not (self.work / "data").exists() and not (self.work / "raw").exists():
+        if not any((self.work / channel).exists() for channel in ("data", "raw", "attributes")):
             msg = "A snapshot needs a materialized main result, including for empty output"
             raise ContractError(msg)
+        metadata = {"level_schema_version": LEVEL_SCHEMA_VERSION, "eligible_for_training": False, **metadata}
+        self._validate_levels(metadata)
         inventory = []
         for path in sorted(self.work.rglob("*")):
             if not path.is_file():
@@ -262,7 +393,8 @@ class Snapshot:
                 stream.write(canonical_json(item) + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
-        logical_files = [item for item in inventory if item["path"].startswith(("data/", "raw/"))]
+        primary_prefixes = ("attributes/",) if metadata.get("artifact_kind") == "attributes" else ("data/", "raw/")
+        logical_files = [item for item in inventory if item["path"].startswith(primary_prefixes)]
         manifest = {
             "schema_version": "1.0",
             "artifact_id": app.artifact_id,
@@ -331,6 +463,7 @@ class ArtifactStore:
                 "config": config,
                 "code": code,
                 "execution": execution or {"mode": "cpu_reference"},
+                "level_schema_version": LEVEL_SCHEMA_VERSION,
                 "created_at": _now(),
             },
         )

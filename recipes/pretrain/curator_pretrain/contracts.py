@@ -13,10 +13,31 @@ from uuid import uuid4
 
 MARIN_COMMIT = "e19b29901a8da95c5898d38973448ecf61509fa2"
 CURATOR_BASE = "5a781387ff6b9b4644da3e42168cee2240bc0a42"
-LEVELS = frozenset({"L1", "L2", "L3"})
+LEVEL_SCHEMA_VERSION = "2.0"
+LEVELS = frozenset({"L0", "L1", "L2", "L3", "L4"})
+LEVEL_REQUIRED_STATUSES = {
+    "L0": {},
+    "L1": {"normalization_status": "completed"},
+    "L2": {
+        "deduplication_status": "completed",
+        "decontamination_status": "completed",
+        "quality_scoring_status": "not_run",
+        "clustering_status": "not_run",
+    },
+    "L3": {"quality_scoring_status": "completed", "clustering_status": "completed"},
+    "L4": {"specialized_validation_status": "passed"},
+}
+L3_ATTRIBUTE_COLUMNS = frozenset({"quality_score", "quality_bucket", "domain_id", "cluster_id", "embedding"})
 DATA_TYPES = frozenset({"web", "code", "math", "synthetic", "long_context", "reasoning", "agentic", "other"})
 PROTECTED_COLUMNS = frozenset(
-    {"trace_record_id", "trace_source_snapshot_id", "trace_content_hash", "trace_source_id", "level"}
+    {
+        "trace_record_id",
+        "trace_source_snapshot_id",
+        "trace_content_hash",
+        "trace_source_id",
+        "level",
+        "level_schema_version",
+    }
 )
 
 
@@ -75,11 +96,59 @@ def assert_level(level: str, data_types: list[str]) -> None:
         or any(not isinstance(value, str) for value in data_types)
         or not set(data_types) <= DATA_TYPES
     ):
-        msg = "Expected level L1/L2/L3 and declared data_types"
+        msg = "Expected level L0-L4 and declared data_types"
         raise ContractError(msg)
-    if level == "L3" and not set(data_types) & {"synthetic", "long_context", "reasoning", "agentic"}:
-        msg = "L3 needs a synthetic/long_context/reasoning/agentic data type"
+    if level == "L4" and not set(data_types) & {"synthetic", "long_context", "reasoning", "agentic"}:
+        msg = "L4 needs a synthetic/long_context/reasoning/agentic data type"
         raise ContractError(msg)
+
+
+def level_requirements(level: str) -> dict[str, str]:
+    requirements = {}
+    for boundary in sorted(LEVELS):
+        if boundary > level:
+            break
+        requirements.update(LEVEL_REQUIRED_STATUSES[boundary])
+    return requirements
+
+
+def _require_artifact_identity(metadata: dict[str, Any], field: str) -> None:
+    identity = metadata.get(field)
+    if not isinstance(identity, str) or not identity:
+        msg = f"Data level requires its frozen {field}"
+        raise ContractError(msg)
+    validate_id(identity)
+
+
+def _validate_level_evidence(metadata: dict[str, Any], level: str) -> None:
+    evaluation_hash = metadata.get("evaluation_manifest_sha256")
+    if level >= "L2" and not (isinstance(evaluation_hash, str) and re.fullmatch(r"[a-f0-9]{64}", evaluation_hash)):
+        msg = "L2 and above require the consumed sealed evaluation manifest SHA-256"
+        raise ContractError(msg)
+    if level >= "L2":
+        _require_artifact_identity(metadata, "dedup_reference_pool_artifact_id")
+    if level >= "L3":
+        for field in ("quality_policy_artifact_id", "domain_mapping_artifact_id"):
+            _require_artifact_identity(metadata, field)
+    if level == "L4":
+        assert_level(level, metadata.get("data_types", []))
+        _require_artifact_identity(metadata, "specialized_validation_artifact_id")
+
+
+def validate_level_metadata(metadata: dict[str, Any]) -> None:
+    level = metadata.get("level")
+    if (
+        metadata.get("level_schema_version") != LEVEL_SCHEMA_VERSION
+        or not isinstance(level, str)
+        or level not in LEVELS
+    ):
+        msg = "Data levels require the current L0-L4 schema; preserve legacy artifacts and reprocess explicitly"
+        raise ContractError(msg)
+    for field, required in level_requirements(level).items():
+        if metadata.get(field) != required:
+            msg = f"{level} requires {field}={required}; partial scoring/clustering is not a corpus level"
+            raise ContractError(msg)
+    _validate_level_evidence(metadata, level)
 
 
 def require_eval(manifest_path: str | None) -> dict[str, Any]:

@@ -200,6 +200,7 @@ class MainPipeline(TrackedRun):
                 raise ContractError(msg)
             return {
                 "level": "L1",
+                "normalization_status": "completed",
                 "source_id": source["source_id"],
                 "input_records": total,
                 "error_records": snapshot.counts["errors"],
@@ -229,7 +230,12 @@ class MainPipeline(TrackedRun):
             if snapshot.counts["data"] != self.store.verify(parent)["counts"]["data"]:
                 msg = "Map extensions must retain every record ID; use explicit rejection or split/merge contracts"
                 raise ContractError(msg)
-            return {"level": "L2", "eligible_for_training": False, "decontamination_status": "eval_pending"}
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "eligible_for_training": False,
+                "decontamination_status": "eval_pending",
+            }
 
         return self._execute(name, parameters, (parent,), apply)
 
@@ -300,7 +306,8 @@ class MainPipeline(TrackedRun):
                 msg = "Cleaning must account for every input record in retained, rejected and decision channels"
                 raise ContractError(msg)
             return {
-                "level": "L2",
+                "level": "L1",
+                "normalization_status": "completed",
                 "source_id": source["source_id"],
                 "eligible_for_training": False,
                 "deduplication_status": "integration_pending",
@@ -325,7 +332,8 @@ class MainPipeline(TrackedRun):
                 ],
             )
             return {
-                "level": "L2",
+                "level": "L1",
+                "normalization_status": "completed",
                 "eligible_for_training": False,
                 "deduplication_status": "integration_pending",
                 "decontamination_status": "eval_pending",
@@ -338,14 +346,24 @@ class MainPipeline(TrackedRun):
     def _run(self, until: str) -> dict[str, Any]:
         from nemo_curator.core.client import RayClient
 
-        if until not in {"normalize", "clean"}:
-            msg = "The NeMo composition currently stops at normalize/clean; Marin dedup integration is pending"
+        if until not in {"ingest", "normalize", "clean"}:
+            msg = "The NeMo composition currently stops at ingest/normalize/clean; Marin dedup integration is pending"
+            raise ContractError(msg)
+        if self.l1_refs and until == "ingest":
+            msg = "Fixed L1 inputs are already normalized; use normalize or clean, not the L0 ingest boundary"
             raise ContractError(msg)
         sources = [] if self.l1_refs else self.config["sources"]
         if sum(Path(name).stat().st_size for source in sources for name in source["files"]) > self.max_input_bytes:
             msg = "Input exceeds the current coordinator byte bound"
             raise ContractError(msg)
         inventories = [source_inventory(source) for source in sources]
+        raw_refs = [self._ingest(source, inventory) for source, inventory in zip(sources, inventories, strict=True)]
+        if until == "ingest":
+            return {
+                **self._finish(raw_refs, "stopped_after_ingest"),
+                "eligible_for_training": False,
+                "next_stage": "normalize",
+            }
         normalized, cleaned = [], []
         with RayClient(include_dashboard=False):
             if self.l1_refs:
@@ -354,8 +372,7 @@ class MainPipeline(TrackedRun):
                     for index, ref in enumerate(self.l1_refs):
                         source_id = self.store.verify(ref)["metadata"].get("source_id", f"fixed_l1_{index}")
                         cleaned.append(self._clean({"source_id": source_id}, ref))
-            for source, inventory in zip(sources, inventories, strict=True):
-                raw = self._ingest(source, inventory)
+            for source, raw in zip(sources, raw_refs, strict=True):
                 ref = self._normalize(source, raw)
                 normalized.append(ref)
                 if until == "clean":

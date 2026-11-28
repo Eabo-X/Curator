@@ -28,8 +28,6 @@ repos:
     hooks:
       - id: check-added-large-files
         args: ['--maxkb=1000']
-        # Preserve the original resolution of the supplied pipeline diagram.
-        exclude: ^recipes/pretrain/assets/main-pipeline\.png$
       - id: check-case-conflict
       - id: check-yaml
       - id: detect-private-key

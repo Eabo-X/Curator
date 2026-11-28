@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from .artifacts import ArtifactStore, Snapshot, capture_code
 from .config import RECIPE_DIR, REPOSITORY, _bounds, _validate_sections
-from .contracts import ArtifactRef, ContractError, digest, file_sha256
+from .contracts import LEVEL_SCHEMA_VERSION, ArtifactRef, ContractError, digest, file_sha256
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -112,7 +112,8 @@ class TrackedRun(ABC):
                 "actual_input_paths": source["files"],
                 "upstream_level": source.get("upstream_level"),
                 "data_types": source.get("data_types", ["other"]),
-                "level": "L1",
+                "level": "L0",
+                "level_schema_version": LEVEL_SCHEMA_VERSION,
             }
             (snapshot.work / ".provenance.json").write_text(
                 json.dumps(provenance, ensure_ascii=False, indent=2) + "\n"
@@ -139,6 +140,8 @@ class TrackedRun(ABC):
         result = {
             "pipeline_run_id": self.run_id,
             "execution_mode": self.execution_mode,
+            "level_schema_version": LEVEL_SCHEMA_VERSION,
+            "artifact_levels": {ref.artifact_id: self.store.verify(ref)["metadata"].get("level") for ref in refs},
             "status": status,
             "artifacts": [ref.to_dict() for ref in refs],
             "downstream_execution": "not_started",

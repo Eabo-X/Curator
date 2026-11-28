@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from .config import validate_main_sources
-from .contracts import ContractError, EvalPendingError, require_eval
+from .contracts import LEVEL_SCHEMA_VERSION, LEVELS, ContractError, EvalPendingError, level_requirements, require_eval
 from .extensions import ACTIVE_SLOTS, SLOTS
 
 CHECKS = {
@@ -19,12 +19,15 @@ CHECKS = {
         "concurrent_commit",
         "empty_snapshot",
         "tamper_detection",
+        "level_schema_compatibility",
+        "level_transition_gates",
     ],
     "adapter": [
         "field_mapping",
         "original_id_retention",
         "malformed_records",
         "source_bytes",
+        "l0_to_l1_normalization",
         "schema_and_counts",
         "restart_roundtrip",
     ],
@@ -100,6 +103,8 @@ CHECKS = {
         "source_and_quality_audit",
         "cross_pool_dedup",
         "sealed_eval_decontamination",
+        "l2_requires_dedup_and_decontamination",
+        "l3_requires_scoring_and_clustering",
         "paired_inclusion_cpt",
         "repeat_seed",
         "admission_report",
@@ -156,6 +161,10 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
     pending = "eval_pending" if eval_reference is None else "integration_pending"
     return {
         "execution_framework": "nemo_curator",
+        "level_schema_version": LEVEL_SCHEMA_VERSION,
+        "level_requirements": {level: level_requirements(level) for level in sorted(LEVELS)},
+        "l2_reference_scope": "frozen original dataset Pool and sealed user evaluation manifest",
+        "executable_boundaries": {"ingest": "L0", "normalize": "L1", "clean": "L1"},
         "source_submission_format": "parquet",
         "data_storage_format": "parquet",
         "main_entrypoint": "run",
@@ -170,6 +179,7 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
             {
                 "stage": 1,
                 "name": "ingest_normalize",
+                "level_transition": "L0 -> L1",
                 "implementation": "nemo_base_reader_with_source_adapter",
                 "state": "linux_integration_validation_pending",
                 "reuse": [
@@ -183,6 +193,7 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
             {
                 "stage": 2,
                 "name": "clean",
+                "output_level": "L1",
                 "implementation": "nemo_native_stage_composition",
                 "state": "linux_integration_validation_pending",
                 "reuse": ["Modify", "Score", "Filter", "ParquetReaderStage", "ParquetWriter"],
@@ -190,6 +201,7 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
             {
                 "stage": 2,
                 "name": "marin_exact_candidates_verify",
+                "output_level_until_decontamination": "L1",
                 "implementation": "marin_kernels_and_cpu_reference_only",
                 "state": "nemo_workflow_integration_pending",
                 "native_defaults_are_marin_equivalent": False,
@@ -197,24 +209,36 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
             {
                 "stage": 2,
                 "name": "decontamination_and_final_selection",
+                "level_transition": "L1 -> L2 only after completed dedup and decontamination",
                 "implementation": "marin_integration_pending",
                 "state": pending,
             },
             {
                 "stage": 3,
                 "name": "quality_scoring_and_percentiles",
+                "output": "ungraded quality attributes referencing unchanged L2; corpus publication waits for clustering",
                 "implementation": "percentile_math_ready_model_adapter_pending",
                 "state": "blocked_by_stage_2",
                 "reuse": ["FineWebNemotronEduClassifier", "FineWebMixtralEduClassifier", "Score", "Filter"],
             },
             {
+                "stage": 3,
+                "name": "domain20_clustering_and_l3_join",
+                "level_transition": "unscored/unclustered L2 -> L3 only after both quality and domain attributes are joined",
+                "implementation": "marin_clustering_and_attribute_join_integration_pending",
+                "state": "blocked_by_quality_attributes",
+                "reuse": ["EmbeddingCreatorStage"],
+            },
+            {
                 "stage": 4,
-                "name": "domain20_qwen_climb",
+                "name": "qwen_tokenization_and_climb_mix",
+                "input_level": "L3",
                 "implementation": "inventory_and_proposals_ready_training_adapters_pending",
                 "state": "blocked_by_stage_3",
-                "reuse": ["EmbeddingCreatorStage", "MegatronTokenizerWriter", "CLIMB steps 5-8"],
+                "reuse": ["MegatronTokenizerWriter", "CLIMB steps 5-8"],
             },
         ],
         "validation_branches": ["new_data", "cleaning", "quality_classifier", "data_mix_structure"],
         "reference_eval_materials_auto_loaded": False,
+        "l4_publication": "specialized validation evidence required; no automatic promotion",
     }

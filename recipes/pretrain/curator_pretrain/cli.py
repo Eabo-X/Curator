@@ -29,7 +29,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     run = commands.add_parser("run", help="Execute the NeMo-native ingest/clean composition on Linux")
     run.add_argument("--config", type=Path, required=True)
-    run.add_argument("--until", choices=["normalize", "clean"], default="clean")
+    run.add_argument("--until", choices=["ingest", "normalize", "clean"], default="clean")
     run.add_argument("--resume-run-id")
     run.add_argument(
         "--from-l1", action="append", default=[], help="Start cleaning from a sealed normalized L1 artifact ID"
@@ -38,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
         "run-reference", help="Run the bounded CPU golden reference, not the main pipeline"
     )
     reference.add_argument("--config", type=Path, required=True)
-    reference.add_argument("--until", choices=["normalize", "exact", "verify"], default="exact")
+    reference.add_argument("--until", choices=["ingest", "normalize", "exact", "verify"], default="exact")
     reference.add_argument("--resume-run-id")
     components = commands.add_parser(
         "components", help="Inspect registered contributor interfaces and effective parameters"

@@ -13,14 +13,16 @@
 
 ## 🚀 预训练数据贡献入口 · Pretraining Pipeline
 
-基于 **NeMo Curator + Marin + CLIMB** 的四阶段主流程：**接入 → 清洗、去重与去污 → 质量评分 → Data Mix**。
+基于 **NeMo Curator + Marin + CLIMB** 的四阶段主流程：**接入 → 清洗、去重与去污 → 质量评分与域构建 → Data Mix**。
 
 | 我想做什么 | 从这里开始 |
 | --- | --- |
-| **贡献新数据集**，或从同一 L1 产出新的清洗结果 L2 | [进入「数据与清洗结果」贡献路线 →](recipes/pretrain/README.md#data-contributors) |
+| **贡献新数据集**，或从同一 L1 产出新的清洗结果 | [进入「数据与清洗结果」贡献路线 →](recipes/pretrain/README.md#data-contributors) |
 | **新增或替换组件**，接入主流程并完成验证 | [进入「组件」贡献路线 →](recipes/pretrain/README.md#component-contributors) |
 
 **[查看主流程图、运行范围与完整贡献指南 →](recipes/pretrain/README.md)**
+
+数据层级：**L0 原始 → L1 归一化 → L2 按原数据集与 eval 去重去污（无评分、无聚类）→ L3 评分＋聚类 → L4 专项高质量数据**。层级与四个流程阶段分别记录。
 
 > **当前边界：** 正式入口使用 NeMo Stage 编排，Linux 集成与后续 Workflow 仍待验证/接入；正式 eval 未到位的步骤保持等待。
 

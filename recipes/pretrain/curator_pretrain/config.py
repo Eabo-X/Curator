@@ -136,7 +136,7 @@ def _source_metadata(source: dict[str, Any]) -> None:
     if not isinstance(source.get("text_field", "text"), str) or not source.get("text_field", "text"):
         msg = "text_field must name a nonempty source column"
         raise ContractError(msg)
-    assert_level("L1", source.get("data_types", ["other"]))
+    assert_level("L0", source.get("data_types", ["other"]))
 
 
 def validate_main_sources(config: dict[str, Any]) -> None:

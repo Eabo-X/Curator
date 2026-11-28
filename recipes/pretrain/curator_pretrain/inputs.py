@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .artifacts import validate_tracing_columns
-from .contracts import ArtifactRef, ContractError
+from .contracts import LEVEL_SCHEMA_VERSION, ArtifactRef, ContractError, validate_level_metadata
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -26,7 +26,11 @@ def _partition_ids(path: Path) -> set[str]:
     ):
         msg = "A normalized L1 must contain document text"
         raise ContractError(msg)
-    table = parquet.read(columns=[name for name in names if name.startswith("trace_") or name in {"level", "text"}])
+    table = parquet.read(
+        columns=[
+            name for name in names if name.startswith("trace_") or name in {"level", "level_schema_version", "text"}
+        ]
+    )
     validate_tracing_columns(table)
     if table["text"].null_count:
         msg = "Normalized L1 text must be non-null; malformed records belong to the errors channel"
@@ -57,9 +61,10 @@ def resolve_l1_inputs(
     for artifact_id in artifact_ids:
         ref = store.resolve(artifact_id)
         manifest = store.verify(ref)
+        validate_level_metadata(manifest["metadata"])
         paths = sorted((store.root / ref.relative_path / "data").glob("*.parquet"))
         if manifest["metadata"].get("level") != "L1" or not paths:
-            msg = "Use a sealed normalized L1 with a data table, not a raw-file-only or L2 artifact"
+            msg = f"Use a sealed normalized L1 under schema {LEVEL_SCHEMA_VERSION}, not L0 raw files or a later level"
             raise ContractError(msg)
         if maximum_records is not None and manifest["counts"]["data"] > maximum_records:
             msg = "Fixed L1 exceeds the current coordinator record bound"

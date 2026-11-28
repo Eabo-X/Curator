@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
 
-from .contracts import ContractError, digest, file_sha256
+from .contracts import LEVEL_SCHEMA_VERSION, ContractError, digest, file_sha256
 from .dedup import content_id
 
 if TYPE_CHECKING:
@@ -84,6 +84,7 @@ def normalize_records(
             "trace_source_id": source["source_id"],
             "trace_source_locator": json.dumps(locator, sort_keys=True),
             "level": "L1",
+            "level_schema_version": LEVEL_SCHEMA_VERSION,
             "source_payload_json": json.dumps(payload, ensure_ascii=True, default=str),
         }
         text = payload.get(source.get("text_field", "text")) if isinstance(payload, dict) else None
@@ -121,5 +122,8 @@ def nonempty_text(text: str) -> bool:
     return bool(text.strip())
 
 
-def cleaned_level(_level: str) -> str:
-    return "L2"
+def cleaned_level(level: str) -> str:
+    if level != "L1":
+        msg = "Cleaning consumes normalized L1; rewriting higher-level data requires reprocessing its gates"
+        raise ContractError(msg)
+    return "L1"

@@ -89,6 +89,7 @@ class ReferencePipeline(TrackedRun):
             _lineage(snapshot, raw, errors, "errors")
             return {
                 "level": "L1",
+                "normalization_status": "completed",
                 "input_records": len(rows) + len(errors),
                 "error_records": len(errors),
                 "source_id": source["source_id"],
@@ -109,7 +110,7 @@ class ReferencePipeline(TrackedRun):
             rows, rejected, decisions = [], [], []
             for row in self.store.read_rows(normalized):
                 text = re.sub(r"\s{" + str(cap + 1) + r",}", lambda m: m.group(0)[:cap], row["text"])
-                result = {**row, "text": text, "trace_content_hash": content_id(text), "level": "L2"}
+                result = {**row, "text": text, "trace_content_hash": content_id(text), "level": "L1"}
                 keep = bool(text.strip())
                 (rows if keep else rejected).append(result)
                 decisions.append(
@@ -125,7 +126,8 @@ class ReferencePipeline(TrackedRun):
             _lineage(snapshot, normalized, rows)
             _lineage(snapshot, normalized, rejected, "rejected")
             return {
-                "level": "L2",
+                "level": "L1",
+                "normalization_status": "completed",
                 "decontamination_status": "eval_pending",
                 "cleaning_profile": "marin_whitespace_only",
             }
@@ -133,8 +135,8 @@ class ReferencePipeline(TrackedRun):
         return self._execute("clean:" + source["source_id"], {"max_whitespace_run_chars": cap}, (normalized,), apply)
 
     def _run(self, until: str) -> dict[str, Any]:  # noqa: C901,PLR0915
-        if until not in {"normalize", "exact", "verify"}:
-            msg = "The executable boundary is normalize/exact/verify; downstream execution is gated"
+        if until not in {"ingest", "normalize", "exact", "verify"}:
+            msg = "The executable boundary is ingest/normalize/exact/verify; downstream execution is gated"
             raise ContractError(msg)
         input_bytes = sum(Path(name).stat().st_size for source in self.config["sources"] for name in source["files"])
         if input_bytes > self.max_input_bytes:
@@ -144,12 +146,17 @@ class ReferencePipeline(TrackedRun):
         if sum(item["bytes"] for items in inventories for item in items) > self.max_input_bytes:
             msg = "Bounded byte limit exceeded; use the distributed deployment path"
             raise ContractError(msg)
-        normalized, cleaned = [], []
+        raw_refs, normalized, cleaned = [], [], []
         for source, inventory in zip(self.config["sources"], inventories, strict=True):
             raw = self._ingest(source, inventory)
+            raw_refs.append(raw)
+            if until == "ingest":
+                continue
             normalized.append(self._normalize(source, raw))
             if until != "normalize":
                 cleaned.append(self._clean(source, normalized[-1]))
+        if until == "ingest":
+            return self._finish(raw_refs, "stopped_after_ingest")
         if until == "normalize":
             return self._finish(normalized, "stopped_after_normalize")
 
@@ -163,7 +170,7 @@ class ReferencePipeline(TrackedRun):
                     raise ContractError(msg)
                 snapshot.write_rows("data", rows)
                 _lineage(snapshot, ref, rows)
-            return {"level": "L2", "decontamination_status": "eval_pending"}
+            return {"level": "L1", "normalization_status": "completed", "decontamination_status": "eval_pending"}
 
         union = self._execute(
             "merge_sources",
@@ -178,7 +185,12 @@ class ReferencePipeline(TrackedRun):
             snapshot.write_rows("data", _merge_attributes(rows, attrs))
             snapshot.write_rows("attributes", attrs)
             _lineage(snapshot, union, rows)
-            return {"level": "L2", "reference_commit": MARIN_COMMIT, "decontamination_status": "eval_pending"}
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "reference_commit": MARIN_COMMIT,
+                "decontamination_status": "eval_pending",
+            }
 
         exact_ref = self._execute(
             "exact_mark", {"canonical_order": ["source_name", "file_order", "row_group", "row_index"]}, (union,), exact
@@ -193,7 +205,12 @@ class ReferencePipeline(TrackedRun):
             snapshot.write_rows("data", _merge_attributes(rows, attrs))
             snapshot.write_rows("attributes", attrs)
             _lineage(snapshot, exact_ref, rows)
-            return {"level": "L2", "reference_commit": MARIN_COMMIT, "decontamination_status": "eval_pending"}
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "reference_commit": MARIN_COMMIT,
+                "decontamination_status": "eval_pending",
+            }
 
         signature_ref = self._execute("minhash_lsh", asdict(params), (exact_ref,), minhash)
 
@@ -204,7 +221,8 @@ class ReferencePipeline(TrackedRun):
             snapshot.write_rows("attributes", attrs)
             _lineage(snapshot, signature_ref, rows)
             return {
-                "level": "L2",
+                "level": "L1",
+                "normalization_status": "completed",
                 "reference_commit": MARIN_COMMIT,
                 "decontamination_status": "eval_pending",
                 "cc_backend": "bounded_union_find",
@@ -221,7 +239,12 @@ class ReferencePipeline(TrackedRun):
             snapshot.write_rows("data", _merge_attributes(rows, attrs))
             snapshot.write_rows("attributes", attrs)
             _lineage(snapshot, candidate_ref, rows)
-            return {"level": "L2", "reference_commit": MARIN_COMMIT, "decontamination_status": "eval_pending"}
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "reference_commit": MARIN_COMMIT,
+                "decontamination_status": "eval_pending",
+            }
 
         verified = self._execute("fuzzy_verify", verify_params.model_dump(), (candidate_ref,), verify)
 
@@ -234,7 +257,8 @@ class ReferencePipeline(TrackedRun):
             _lineage(snapshot, verified, kept)
             _lineage(snapshot, verified, rejected, "rejected")
             return {
-                "level": "L2",
+                "level": "L1",
+                "normalization_status": "completed",
                 "decontamination_status": "eval_pending",
                 "eligible_for_training": False,
                 "policy": "marin_fuzzy_exemptions_v1",
