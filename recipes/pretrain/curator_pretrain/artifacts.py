@@ -68,6 +68,13 @@ def validate_tracing_columns(table: pa.Table) -> None:
         raise ContractError(msg)
 
 
+def table_from_rows(rows: list[dict[str, Any]]) -> pa.Table:
+    columns = dict.fromkeys(name for row in rows for name in row) if rows else dict(RECORD_COLUMN_TYPES)
+    return pa.table(
+        {name: pa.array([row.get(name) for row in rows], type=RECORD_COLUMN_TYPES.get(name)) for name in columns}
+    )
+
+
 def _json_new(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(new_id(".write"))
@@ -97,7 +104,19 @@ def capture_code(repository: Path, recipe_dir: Path) -> tuple[dict[str, Any], by
         if path.is_file() and path.suffix in {".py", ".toml"} and "__pycache__" not in path.parts:
             sources[path.relative_to(repository).as_posix()] = path.read_bytes()
     versions = {}
-    for name in ("numpy", "pyarrow", "pydantic", "xxhash", "marin-dupekit", "marin-dupekit-native"):
+    for name in (
+        "numpy",
+        "pyarrow",
+        "pydantic",
+        "xxhash",
+        "marin-dupekit",
+        "marin-dupekit-native",
+        "nemo-curator",
+        "ray",
+        "cosmos-xenna",
+        "pandas",
+        "transformers",
+    ):
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -161,10 +180,7 @@ class Snapshot:
         if self._closed or channel not in CHANNELS:
             msg = "Cannot write a closed snapshot or an unknown channel"
             raise ContractError(msg)
-        columns = dict.fromkeys(name for row in rows for name in row) if rows else dict(RECORD_COLUMN_TYPES)
-        table = pa.table(
-            {name: pa.array([row.get(name) for row in rows], type=RECORD_COLUMN_TYPES.get(name)) for name in columns}
-        )
+        table = table_from_rows(rows)
         if channel == "data" and "text" in table.column_names:
             validate_tracing_columns(table)
         folder = self.work / channel
@@ -301,13 +317,22 @@ class ArtifactStore:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def create_run(self, config: dict[str, Any], repository: Path, recipe_dir: Path) -> str:
+    def create_run(
+        self, config: dict[str, Any], repository: Path, recipe_dir: Path, *, execution: dict[str, Any] | None = None
+    ) -> str:
         run_id = new_id("run")
         folder = self.root / "runs" / run_id
         folder.mkdir(parents=True)
         code, patch, sources = capture_code(repository, recipe_dir)
         _json_new(
-            folder / "run.json", {"pipeline_run_id": run_id, "config": config, "code": code, "created_at": _now()}
+            folder / "run.json",
+            {
+                "pipeline_run_id": run_id,
+                "config": config,
+                "code": code,
+                "execution": execution or {"mode": "cpu_reference"},
+                "created_at": _now(),
+            },
         )
         (folder / "code.patch").write_bytes(patch)
         for name, payload in sources.items():
@@ -342,6 +367,7 @@ class ArtifactStore:
                 "parameters": parameters,
                 "input_contents": [m["logical_digest"] for m in input_manifests],
                 "code": code_identity(self.run_info(run_id)["code"]),
+                "execution": self.run_info(run_id).get("execution"),
             }
         )
         app_id, artifact_id = new_id("apply"), new_id("artifact")

@@ -1,16 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Linux Curator stages; workers emit receipts and the coordinator commits once."""
+"""NeMo extensions for source provenance, complete channels and artifact receipts."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from nemo_curator.stages.base import ProcessingStage
+from nemo_curator.stages.text.io.reader.base import BaseFileReader, ReaderOutput
+from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+from nemo_curator.stages.text.io.writer.parquet import ParquetWriter
+from nemo_curator.stages.text.modifiers.doc_modifier import DocumentModifier
 from nemo_curator.tasks import DocumentBatch, FileGroupTask
 
+from .artifacts import RECORD_COLUMN_TYPES, table_from_rows, validate_tracing_columns
 from .contracts import PROTECTED_COLUMNS, ContractError
-from .fragments import FragmentContext, write_fragment
+from .fragments import FragmentContext, new_fragment_folder, seal_fragment
+from .source_adapter import limit_whitespace, normalize_records, read_raw_records
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+KEEP_FIELD = "trace_clean_keep"
+
+
+def write_native_fragment(
+    context: FragmentContext, partition_id: str, batch: DocumentBatch, *, framework_task_id: str
+) -> Path:
+    """Delegate Parquet formatting to NeMo; add only the immutable commit receipt."""
+    table = batch.to_pyarrow()
+    types = {**RECORD_COLUMN_TYPES, KEEP_FIELD: pa.bool_()}
+    for name in set(table.column_names) & set(types):
+        if table.num_rows == 0 or pa.types.is_null(table[name].type):
+            table = table.set_column(table.schema.get_field_index(name), name, pc.cast(table[name], types[name]))
+    if context.channel == "data":
+        validate_tracing_columns(table)
+        if "text" not in table.column_names:
+            msg = "A text shard cannot omit its document text"
+            raise ContractError(msg)
+    folder = new_fragment_folder(context)
+    writer = ParquetWriter(path=str(folder), mode="error", write_kwargs={"compression": "zstd"})
+    payload = folder / "data.parquet"
+    writer.write_data(DocumentBatch(dataset_name=batch.dataset_name, data=table), str(payload))
+    return seal_fragment(context, partition_id, payload, framework_task_id=framework_task_id)
 
 
 @dataclass
@@ -29,16 +65,135 @@ class TrackedParquetShardWriter(ProcessingStage[DocumentBatch, FileGroupTask]):
         return ["data"], []
 
     def process(self, batch: DocumentBatch) -> FileGroupTask:
-        if not batch.task_id:
-            msg = "A Curator task must have its framework-assigned task_id"
+        partition_id = batch._metadata.get("project_partition_id")
+        parent_id = self.input_artifact_id or batch._metadata.get("project_input_artifact_id")
+        if not batch.task_id or not partition_id or not parent_id:
+            msg = "Tracked output needs a predeclared project partition and a framework-assigned task ID"
             raise ContractError(msg)
-        table = batch.to_pyarrow()
         context = FragmentContext(
-            Path(self.attempt_root), self.application_id, self.attempt_id, self.input_artifact_id, self.channel
+            Path(self.attempt_root), self.application_id, self.attempt_id, parent_id, self.channel
         )
-        receipt = write_fragment(context, str(batch.task_id), table)
+        receipt = write_native_fragment(context, partition_id, batch, framework_task_id=batch.task_id)
         return FileGroupTask(
             dataset_name=batch.dataset_name,
             data=[str(receipt.parent / "data.parquet")],
             _metadata={**batch._metadata, "format": "parquet", "project_fragment_receipt": str(receipt)},
+            _stage_perf=batch._stage_perf,
         )
+
+
+class MarinWhitespaceModifier(DocumentModifier):
+    def __init__(self, cap: int = 128):
+        super().__init__()
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+            msg = "Whitespace cap must be a positive integer"
+            raise ContractError(msg)
+        self.cap = cap
+
+    def modify_document(self, text: str) -> str:
+        return limit_whitespace(text, self.cap)
+
+
+@dataclass(kw_only=True)
+class SourceNormalizationReader(BaseFileReader):
+    """Extend NeMo's reader lifecycle for raw locators and malformed JSONL records."""
+
+    source: dict[str, Any]
+    provenance: dict[str, Any]
+    raw_root: str
+    context: FragmentContext
+    maximum_records: int
+    allow_empty: bool = True
+    name: str = "project_source_normalization_reader"
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], sorted(RECORD_COLUMN_TYPES)
+
+    def _parquet_records(self, path: Path, item: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any, None]]:
+        parquet = pq.ParquetFile(path)
+        if parquet.metadata.num_rows > self.maximum_records:
+            msg = "Source partition exceeds the configured record limit; repartition the source first"
+            raise ContractError(msg)
+        frame = ParquetReaderStage().read_data([str(path)])
+        rows = iter(pa.Table.from_pandas(frame, preserve_index=False).to_pylist())
+        for group in range(parquet.num_row_groups):
+            for index in range(parquet.metadata.row_group(group).num_rows):
+                locator = {
+                    "file_order": item["file_order"],
+                    "file": item["name"],
+                    "row_group": group,
+                    "row_index": index,
+                }
+                yield locator, next(rows), None
+
+    def read_task(
+        self, task: FileGroupTask, read_kwargs: dict[str, Any] | None, fields: list[str] | None
+    ) -> ReaderOutput:
+        if len(task.data) != 1 or read_kwargs or fields is not None:
+            msg = "The provenance adapter reads one complete raw file without column projection"
+            raise ContractError(msg)
+        path = Path(task.data[0]).resolve(strict=True)
+        inventory = {
+            (Path(self.raw_root) / "raw" / f"{item['file_order']:06d}-{item['name']}").resolve(): item
+            for item in self.provenance["files"]
+        }
+        if path not in inventory:
+            msg = "Reader task is outside the sealed raw source inventory"
+            raise ContractError(msg)
+        item = inventory[path]
+        records = (
+            self._parquet_records(path, item)
+            if path.suffix == ".parquet"
+            else read_raw_records(Path(self.raw_root), [item])
+        )
+        rows, errors = normalize_records(records, self.source, self.provenance, self.maximum_records)
+        metadata = dict(task._metadata)
+        for channel, values in (
+            ("errors", errors),
+            ("decisions", [{**row, "decision": "error"} for row in errors]),
+        ):
+            context = FragmentContext(
+                self.context.attempt_root,
+                self.context.application_id,
+                self.context.attempt_id,
+                self.context.input_artifact_id,
+                channel,
+            )
+            receipt = write_native_fragment(
+                context,
+                metadata["project_partition_id"],
+                DocumentBatch(dataset_name=task.dataset_name, data=table_from_rows(values)),
+                framework_task_id=task.task_id,
+            )
+            metadata[f"project_{channel}_receipt"] = str(receipt)
+        return ReaderOutput(table_from_rows(rows), metadata)
+
+
+@dataclass
+class CleaningDecisionTap(ProcessingStage[DocumentBatch, DocumentBatch]):
+    context: FragmentContext
+    name: str = "project_cleaning_decision_tap"
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], ["trace_record_id", KEEP_FIELD]
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], []
+
+    def process(self, batch: DocumentBatch) -> DocumentBatch:
+        rows = [
+            {
+                "trace_record_id": row["trace_record_id"],
+                "decision": "keep" if row[KEEP_FIELD] else "reject",
+                "reason_code": "nonempty_text" if row[KEEP_FIELD] else "empty_text",
+            }
+            for row in batch.to_pyarrow().select(["trace_record_id", KEEP_FIELD]).to_pylist()
+        ]
+        receipt = write_native_fragment(
+            self.context,
+            batch._metadata["project_partition_id"],
+            DocumentBatch(dataset_name=batch.dataset_name, data=table_from_rows(rows)),
+            framework_task_id=batch.task_id,
+        )
+        batch._metadata = {**batch._metadata, "project_decisions_receipt": str(receipt)}
+        return batch

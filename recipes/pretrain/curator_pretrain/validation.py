@@ -151,14 +151,38 @@ def main_pipeline_plan(config: dict[str, Any]) -> dict[str, Any]:
         eval_reference = require_eval(config["eval_manifest"])
     pending = "eval_pending" if eval_reference is None else "integration_pending"
     return {
+        "execution_framework": "nemo_curator",
+        "main_entrypoint": "run",
+        "reference_entrypoint": "run-reference",
+        "cpu_fallback": False,
         "evaluation_status": pending,
         "stages": [
-            {"stage": 1, "name": "ingest_normalize", "implementation": "bounded_jsonl_parquet", "state": "available"},
+            {
+                "stage": 1,
+                "name": "ingest_normalize",
+                "implementation": "nemo_base_reader_with_source_adapter",
+                "state": "linux_integration_validation_pending",
+                "reuse": [
+                    "FilePartitioningStage",
+                    "BaseFileReader",
+                    "ParquetReaderStage",
+                    "ParquetWriter",
+                    "Pipeline",
+                ],
+            },
             {
                 "stage": 2,
-                "name": "clean_exact_candidates_verify",
-                "implementation": "marin_bounded_adapter",
-                "state": "requires_compatible_native_environment",
+                "name": "clean",
+                "implementation": "nemo_native_stage_composition",
+                "state": "linux_integration_validation_pending",
+                "reuse": ["Modify", "Score", "Filter", "ParquetReaderStage", "ParquetWriter"],
+            },
+            {
+                "stage": 2,
+                "name": "marin_exact_candidates_verify",
+                "implementation": "marin_kernels_and_cpu_reference_only",
+                "state": "nemo_workflow_integration_pending",
+                "native_defaults_are_marin_equivalent": False,
             },
             {
                 "stage": 2,
@@ -171,12 +195,14 @@ def main_pipeline_plan(config: dict[str, Any]) -> dict[str, Any]:
                 "name": "quality_scoring_and_percentiles",
                 "implementation": "percentile_math_ready_model_adapter_pending",
                 "state": "blocked_by_stage_2",
+                "reuse": ["FineWebNemotronEduClassifier", "FineWebMixtralEduClassifier", "Score", "Filter"],
             },
             {
                 "stage": 4,
                 "name": "domain20_qwen_climb",
                 "implementation": "inventory_and_proposals_ready_training_adapters_pending",
                 "state": "blocked_by_stage_3",
+                "reuse": ["EmbeddingCreatorStage", "MegatronTokenizerWriter", "CLIMB steps 5-8"],
             },
         ],
         "validation_branches": ["new_data", "cleaning", "quality_classifier", "data_mix_structure"],

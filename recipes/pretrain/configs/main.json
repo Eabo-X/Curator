@@ -1,5 +1,6 @@
 {
   "schema_version": "1.0",
+  "execution": {"backend": "xenna", "executor_config": {}},
   "tracking_root": "/mnt/shared/public/pretrain-data",
   "sources": [
     {

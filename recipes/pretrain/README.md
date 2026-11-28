@@ -2,7 +2,9 @@
 
 本目录是个人 fork `Eabo-X/Curator` 的项目改造入口，其上游为 `neuralands/Curator`。目标是把 NVIDIA NeMo Curator 的处理组件，Marin 的去重、去污、聚类与追踪机制，以及 CLIMB 的配比搜索，组织成可追溯、可复验的预训练数据管线。
 
-**目前的可执行版本覆盖有规模上限的本地 JSONL/Parquet 接入、清洗、精确去重标记、Marin 原生 MinHash 适配、候选聚合、包含率核验和去重预览。正式去污染、模型评分、20 域训练及 Qwen Proxy 训练的分布式适配仍待完成。** `plan` 会展示真实实现边界；`run` 不会伪造后续阶段成功。
+**v0.2 的正式 `run` 使用 NeMo `Pipeline`、原生执行器和 Stage 组合，当前接线到接入、清洗与合流。Linux 集成运行尚未验证；Marin 去重 Workflow、正式去污、评分模型、20 域及训练搜索仍待连接。** `plan` 展示实际边界，缺少 NeMo 时直接报错，不退回本地执行器。
+
+v0.1 的 Python/Arrow 有界实现现为 `run-reference`，用于 CPU golden 对照。它通过的检查仅证明参考实现与追踪契约，不证明 NeMo 主流程已经跑通。`curator_pretrain` 是本项目的 recipe/adapter 命名空间，正式执行仍由 NeMo 承担。
 
 正式 eval 集尚未提供。所有依赖它的去污索引、正式去污、质量策略效果验证、Proxy/CPT、Predictor 拟合和发布验收保持等待。文档里的验证步骤是后续必须完成的协议，不代表已经跑过。
 
@@ -10,12 +12,14 @@
 
 | 内容 | 位置 |
 | --- | --- |
-| 配置及 CLI | `configs/main.json`、`curator_pretrain/cli.py` |
+| 配置及 CLI | `configs/main.json`、`curator_pretrain/config.py`、`curator_pretrain/cli.py` |
 | 身份、来源与 eval 契约 | `curator_pretrain/contracts.py` |
-| 不可变快照、提交、校验、运行和尝试 | `curator_pretrain/artifacts.py` |
+| 不可变快照、提交、校验、运行和尝试 | `curator_pretrain/artifacts.py`、`curator_pretrain/tracking.py` |
 | Curator 分片写出与完整性提交协议 | `curator_pretrain/curator_stages.py`、`curator_pretrain/fragments.py` |
-| 主流程有界协调器 | `curator_pretrain/pipeline.py` |
-| Marin 去重适配与政策 | `curator_pretrain/dedup.py` |
+| 正式 NeMo Stage 编排 | `curator_pretrain/pipeline.py` |
+| 来源字段、原始行定位和坏行适配 | `curator_pretrain/source_adapter.py`、`SourceNormalizationReader` |
+| CPU 对照入口；不承担正式调度 | `curator_pretrain/reference_pipeline.py` |
+| Marin 内核适配、政策及有界参考函数 | `curator_pretrain/dedup.py` |
 | 已归属和注明修改的 Marin 核验内核 | `curator_pretrain/_vendor/marin_cluster.py`、`NOTICE.md` |
 | 真实 Qwen token 加权 percentile 算法 | `curator_pretrain/quality.py` |
 | 20 域 token 库存、初始候选与曝光约束 | `curator_pretrain/mix.py` |
@@ -39,11 +43,11 @@
 
 ## 2. 安装与当前可运行入口
 
-Curator 的完整执行环境是 Linux/CUDA/Ray。项目有界协调器不导入 `nemo_curator`，可独立验证 CPU 数据契约；它不能证明 Linux/GPU 分布式集成已经可用。
+正式 `run` 需要已有的 Linux NeMo/Ray 环境，并检查 NeMo 与本 recipe 来自同一 fork checkout。`plan`、追踪查询及显式 `run-reference` 可在不导入 NeMo 的 CPU 环境使用；不会将参考执行当成原生执行。
 
 本 recipe 使用 Python 3.12/3.13；上游允许的 Python 3.11 环境不能直接安装本 recipe。生产执行使用当前 Git checkout 的 editable 安装，以便保存实际源码、提交和补丁；普通 wheel 安装不支持启动协调器。项目依赖的 PyArrow 固定在 `>=23,<24`，与 Curator 的 RAPIDS 上限一致；不要为了安装 recipe 升级到 PyArrow 24 或更高版本。
 
-在项目已有环境安装本目录，不改变上游完整 CUDA 依赖：
+先按根仓库安装说明准备现有 Linux 环境、安装当前 fork 的 NeMo，再安装本目录。这里不重新实现安装器或执行器：
 
 ```bash
 python -m pip install -e recipes/pretrain
@@ -61,24 +65,30 @@ python -m curator_pretrain validation-plan --kind new_data
 来源文件、tracking root 和 Eval Manifest 的相对路径均以配置文件所在目录解析，与启动目录无关。未知顶层或分区配置键、重复物理文件、无效类型和非正整数的有界容量均拒绝；尚待实现的质量/域/训练配置只用于计划，不会因字段存在就触发执行。
 
 ```bash
-python -m curator_pretrain run --config /path/to/main.json --until exact
+python -m curator_pretrain run --config /path/to/main.json --until normalize
+python -m curator_pretrain run --config /path/to/main.json --until clean
 python -m curator_pretrain inspect --root /path/to/tracking_root --artifact-id artifact_...
 python -m curator_pretrain trace --root /path/to/tracking_root --artifact-id artifact_... --record-id record_hash
 python -m curator_pretrain compare --root /path/to/tracking_root --left artifact_... --right artifact_...
-python -m curator_pretrain run --config /path/to/main.json --until exact --resume-run-id run_...
+python -m curator_pretrain run --config /path/to/main.json --until clean --resume-run-id run_...
 ```
 
 `run` 每次默认新建运行。`--resume-run-id` 只用于同一次逻辑运行的失败恢复或继续执行：输入、配置、代码和依赖不一致时拒绝恢复。已提交快照仅验证读取，未完成应用产生新 attempt，旧尝试保留。
 
-执行到模糊去重核验：
+`execution.backend` 选择原生 `xenna`（默认）或 `ray_data`，`executor_config` 直接传给对应 NeMo 执行器。`RayClient` 管理连接；已有 `RAY_ADDRESS` 时复用集群。所有 worker 必须安装同一 fork 与 recipe。执行模式、实际源码和 NeMo/Ray/Xenna/pandas 等依赖版本进入运行记录；参考与原生运行不能混用恢复。
+
+**当前正式入口只允许 `normalize` / `clean`，不会运行有界 Python 去重作为下一步。** 清洗后输出 `marin_workflow_integration_pending`、`eligible_for_training=false`。缺失的正式 Workflow 不能通过更换默认算法绕过。
+
+仅作算法对照的 CPU 参考命令：
 
 ```bash
-python -m curator_pretrain run --config /path/to/main.json --until verify
+python -m curator_pretrain run-reference --config /path/to/main.json --until exact
+python -m curator_pretrain run-reference --config /path/to/main.json --until verify
 ```
 
-这要求环境已有固定 Marin 源码所对应的 `dupekit` 原生后端。该源码声明的 companion wheel 不能假设已发布到公共 PyPI，因此本项目不声明一个无法解析的原生 extra，也不自动安装近似替代包。准备后端遵循固定 Marin checkout 的 `lib/dupekit/README.md` 与 `scripts/rust_mode.py`，在其支持的 Linux 构建环境完成；本适配器先检查该提交的 ASCII/Unicode MinHash 和 CleanText golden vectors，再调用真实内核。
+参考命令中的 `verify` 也要求固定 Marin 源码所对应的 `dupekit` 原生后端。该源码声明的 companion wheel 不能假设已发布到公共 PyPI，因此本项目不声明一个无法解析的原生 extra，也不自动安装近似替代包。准备后端遵循固定 Marin checkout 的 `lib/dupekit/README.md` 与 `scripts/rust_mode.py`，在其支持的 Linux 构建环境完成；本适配器先检查该提交的 ASCII/Unicode MinHash 和 CleanText golden vectors，再调用真实内核。
 
-当前协调器默认最多 5000 条、64 MiB 输入。它将多个来源纳入同一全局去重范围，但会在内存中处理有界记录；不能通过提高上限代替 TB 级分布式改造。精确 union-find 用于有界候选图，不等同于 Marin 的迭代式分布式 CC。大簇拆分、分布式 CC、分片共分区、峰值内存和共享盘故障测试仍需 Linux 集成验证。
+当前追踪协调器仍默认限制 5000 条、64 MiB 输入，记录上限最多 100000。NeMo 承担分片执行，但现有去重参考和追踪唯一性索引仍使用有界内存结构；不能靠提高参数宣称 TB 级可用。union-find 仅留在参考入口。生产大簇拆分、分布式 CC、追踪 join、峰值内存和共享盘故障测试待完成。
 
 ## 3. Main pipeline
 
@@ -86,31 +96,47 @@ python -m curator_pretrain run --config /path/to/main.json --until verify
 
 原图保留 3840 × 4576 分辨率，可点击查看。图中的 Olmix 增量扩展暂不纳入当前范围；阶段②的去重、去污以本文固定的 Marin 标准为准；所有依赖正式 eval 集的步骤保持 `eval_pending`，等待评测集提供后执行。
 
-箭头表示逻辑依赖。检测属性固定到明确的输入快照，逐步保留；最终决定合并全部标记和政策。当前 `dedup_preview` 只供去重审计，明确标记 `eval_pending` 和 `eligible_for_training=false`，不是完成去污的训练 Pool。
+箭头表示逻辑依赖。检测属性固定到明确的输入快照，逐步保留；最终决定合并全部标记和政策。`dedup_preview` 只来自参考入口，不属于原生主流程的完成证据。两种入口在完成正式去污与验收前均不得作为训练 Pool 发布。
+
+### 复用边界与当前接线
+
+| 部分 | 正式主线如何复用 | 项目层增加什么 |
+| --- | --- | --- |
+| 调度和任务 | `Pipeline.run`、`RayClient`、`XennaExecutor` / `RayDataExecutor`、`FileGroupTask` / `DocumentBatch` | 逻辑操作的快照事务；不自建线程池或调度器 |
+| 分片和读取 | `FilePartitioningStage`、`BaseFileReader`、`ParquetReaderStage` | 原始行定位、统一字段、坏行通道 |
+| 清洗和筛选 | `Modify` → `Score` → `Modify`；`Filter` 正向/反向两路 | Marin 空白规则这个小型 `DocumentModifier`、决定记录和 rejected 留存 |
+| Parquet 写出 | `TrackedParquetShardWriter` 委托 `ParquetWriter.write_data` | 独立 attempt 路径、receipt、校验和与提交 |
+| Marin 去重/去污 | 需要在 NeMo Stage/Workflow 上接入固定 Marin 内核；尚未接通 | XXH3/代表选择、MinHash 兼容、包含率核验、来源政策与证据 |
+| 质量与分词 | 使用现有分类器、`Score`/`Filter`、`MegatronTokenizerWriter`；待接线 | 固定 Qwen 库存和 percentile policy、追踪与准入 |
+| 域与配比 | 复用 embedding 与 CLIMB Step 5–8；Marin 聚类适配待接 | 20 域映射、库存/曝光约束、实验快照与验证门槛 |
+
+原生 `ExactDeduplicationWorkflow` 当前使用 MD5 和其自身代表选择规则；原生 fuzzy 的签名实现也不能假设与固定 Marin golden vectors 相同。因此不直接替换你要求的 Marin 标准。应复用 NeMo 的执行、分片、IO 和合适的 shuffle 基础，只扩展经过验证的算法差异；本地参考算法不再充当正式实现。
 
 ### 3.1 阶段一：接入与归一化
 
 | 操作 | 现成能力 | 项目实现与规则 |
 | --- | --- | --- |
 | CC 下载和正文提取 | Curator `CommonCrawlDownloadExtractStage` | 生产适配入口待接；按来源保存 WARC/URL/快照，原始字节不改写 |
-| 已有数据读取 | Curator JSONL/Parquet Reader；本项目有界 Reader | 当前支持本地 JSONL/Parquet，保留源文件和原始行定位；其他格式先写 Adapter |
+| 已有数据读取 | NeMo `BaseFileReader` / `ParquetReaderStage` | 已接入 `SourceNormalizationReader`；在 NeMo reader 生命周期中完成来源适配，Linux 运行待验证 |
 | 字段映射 | Reader 基础能力 | 映射 `text_field`、`id_field`；原始字段完整保存到源快照与 `source_payload_json` |
 | 业务记录身份 | 本项目实现 | 同内容的不同来源/不同行仍有不同 `trace_record_id`；内容 ID 单独存放 |
 | 语言、类型 | Curator 有语言识别组件 | 当前读取来源显式配置；自动语言识别、领域专用 Adapter 待接 |
 
 JSONL 定位保留文件次序、原始行号和字节偏移；Parquet 定位保留 row group 和组内行号。无法解析、非对象、缺少正文，或正文/原始 ID 含不可编码 Unicode 的记录进入独立错误通道，不能静默丢弃。原始字段在 `source_payload_json` 中以可逆 JSON 转义保存，元数据中的异常转义不会中断其他合法记录；原始文件字节始终完整保留。
 
+通用 `JsonlReader` 没有本项目的逐坏行输出和字节定位契约，所以 JSONL 入口扩展 `BaseFileReader`，保留必要的逐行适配；不是另写通用读取框架。Parquet 的正文读取委托原生 `ParquetReaderStage`，项目仅补 row-group 定位。后续逻辑操作读取已封存分片时直接使用原生 Reader。
+
 ### 3.2 阶段二：清洗、Marin 去重和去污
 
 | 环节 | 基线规则 | 当前状态 |
 | --- | --- | --- |
-| 清洗 | 超过 128 字符的连续空白截为原串前 128 字符，更新内容 ID；排除空正文 | 已实现有界 profile；Web/Code/Math 专用清洗待逐项加入验证 |
-| 全局精确标记 | XXH3-128 标准化正文 ID；来源名称、分片、行顺序选代表 | 已实现；保留所有来源记录和代表属性 |
-| 模糊特征 | 先截前 500000 字符，再 CleanText；字符 5-gram；286 permutations、26 bands、每 band 11 行、seed 42 | 原生后端适配与兼容检查已实现；原生环境集成待验证 |
-| 候选图 | LSH 碰撞形成候选，CC 本身不删除记录 | 有界 union-find 已实现；生产迭代 CC 和非收敛状态接入待完成 |
-| 文本核验 | casefold 后不同 word 3-gram；成员 containment≥0.75；长度优先，已删除成员不再作代表 | 归属明确的 Marin 内核已接入；大簇/缓冲分组生产路径待接 |
+| 清洗 | 超过 128 字符的连续空白截为原串前 128 字符，更新内容 ID；排除空正文 | NeMo `Modify` / `Score` / `Filter` 已接线，Linux 运行待验；领域原生规则待逐项配置验收 |
+| 全局精确标记 | XXH3-128 正文 ID；来源名称、分片、行顺序选代表 | 仅有 CPU 对照；正式 NeMo Workflow 适配待接 |
+| 模糊特征 | 先截前 500000 字符，再 CleanText；字符 5-gram；286 permutations、26 bands、每 band 11 行、seed 42 | Marin 后端包装与 golden 检查已有；NeMo 分布式接线待完成 |
+| 候选图 | LSH 碰撞形成候选，CC 本身不删除记录 | union-find 仅供有界参考；正式分布式 CC 待接 |
+| 文本核验 | casefold 后不同 word 3-gram；成员 containment≥0.75；长度优先，已删除成员不再作代表 | Marin 内核已有归属与包装；NeMo 分片/大簇路径待接 |
 | 去污 | 空行分段、空白词 13-gram、Bloom、普通 overlap≥0.5 且至少两个不同命中特征 | 接口与等待状态已定义；执行器尚未迁入，正式 eval 未提供 |
-| 最终筛选 | 合并 exact/fuzzy/contaminated 与来源政策 | 当前仅生成去重预览；去污后正式筛选待接 |
+| 最终筛选 | 合并 exact/fuzzy/contaminated 与来源政策 | 参考入口可生成去重预览；正式去污后筛选待接 |
 
 不能把字符 5-gram、word 3-gram、word 13-gram 替换为统一 Qwen BPE 特征。模糊核验的 0.75 是非对称成员包含率，不是 Jaccard。Jaccard、distinct novel words、实际比较次数另作证据保存。
 
@@ -268,13 +294,15 @@ tracking_root/
 
 ### 接入 Curator 的 Writer
 
-`TrackedParquetShardWriter` 是真实的 `ProcessingStage[DocumentBatch, FileGroupTask]`，使用 Curator 的 `DocumentBatch.to_pyarrow()`，不修改框架 task_id。每个 worker 为本次 attempt 写独立 Parquet 和 receipt，完整保护 trace 列，输出 `project_fragment_receipt` 元数据。worker 不发布正式 artifact。
+`TrackedParquetShardWriter` 是 `ProcessingStage[DocumentBatch, FileGroupTask]`，实际调用 NeMo `ParquetWriter.write_data` 完成格式写出，项目只补 attempt 路径、保护列及 receipt。每个 worker 产生独立 Parquet 和 `project_fragment_receipt`，不发布正式 artifact，也不修改框架 task_id。
 
-Linux 管线集成时，在协调器分配 application/attempt 后，把该 Stage 放在需要留存的逻辑操作出口。协调器使用 `adopt_fragments(snapshot, receipts, expected_task_ids)` 收集结果，再调用 `snapshot.commit(...)`。`expected_task_ids` 必须来自执行前的任务计划；不能用实际返回任务集合代替，丢分片时必须失败。重复 task receipt、跨 attempt、跨分片重复业务 ID、不存在的父记录、错误输入及文件校验不符都拒绝提交。
+协调器用原生 `FilePartitioningStage` 预先得到完整任务清单，并登记 `project_partition_id`。receipt 的历史字段 `task_id` 绑定这个项目分片键；`framework_task_id` 单独保留实际 NeMo ID。两者职责分开，避免根据运行后返回的任务猜测完整性。
 
-正文快照保留所有记录中出现的字段，缺失可选值写为 null；核心文本/来源列使用固定 Arrow 类型，避免某个来源全为 null 时产生不兼容的 null schema。受保护的追踪列必须为非空字符串，level 必须在 L1/L2/L3 中。自动分片采集仅适用于输入 `data` 中已有业务 ID 的透传记录；分裂或新生成的 ID 需由对应 Stage 显式写 lineage。当前父记录/输出唯一性核验使用内存集合，海量分布式执行需换成分片 join/唯一性核验后再验收。
+正式编排已把 Writer 接在归一化、清洗改写、非空标记、保留/拒绝及合流操作出口；每个逻辑操作独立封存。协调器使用 `adopt_fragments(snapshot, receipts, expected_task_ids)` 收集结果，再调用 `snapshot.commit(...)`。丢分片、重复分片键、跨 attempt、跨分片重复业务 ID、不存在的父记录、错误输入及文件校验不符都拒绝提交。清洗决定在原生 `Filter` 之前留存，拒绝路使用同一 `Filter(invert=True)`。
 
-这条接口已实现分片协议；Linux Ray/Xenna 的实际运行仍待集成验证。它只自动记录逐记录透传关系。过滤、去重、Split/Merge 的决定与多父关系仍要在对应 Stage 内明确采集，并把 rejected/errors/decisions 通道一并物化，不能靠 Writer 猜测。
+正文快照保留所有记录中出现的字段，缺失可选值写为 null；核心文本/来源列使用固定 Arrow 类型，避免某个来源全为 null 时产生不兼容的 null schema。受保护追踪列必须为非空字符串，level 必须在 L1/L2/L3 中。普通透传核验父 `data` 中已有业务 ID；归一化单独使用 `source_normalization=True`，校验原始快照、来源、文件定位和从定位计算的 ID，再写 `raw_record` 关系。分裂或新生成 ID 仍需对应 Stage 明确输出 lineage。父记录/输出唯一性核验目前使用有界内存集合，海量执行需换分片 join 后验收。
+
+接口与 NeMo 组合已写入源码；Linux Ray/Xenna 的实际运行仍待集成验证。过滤、去重、Split/Merge 的决定与多父关系必须在相应 Stage 明确采集，Writer 不推断业务关系。
 
 ## 8. Eval 等待与接入规则
 
@@ -290,15 +318,19 @@ Linux 管线集成时，在协调器分配 application/attempt 后，把该 Stag
 
 ## 9. 后续实施顺序与贡献规则
 
-1. 在实际共享挂载和 Linux Curator 环境验证本次快照/去重内核；补 Ray/Xenna 的分片收据与提交协调器。
-2. 迁入固定 Marin 去污完整机制，保持 eval 等待；接入后补原文证据及完整排除通道。
+1. 在 Linux 当前 fork 环境验证原生 ingest/clean 组合、空分片、错误通道、重试及实际共享挂载；当前接线未完成该运行验证。
+2. 将固定 Marin 去重与去污适配成 NeMo Stage/Workflow，复用底层分片、IO、执行和适合的 shuffle；参考入口只作对照。去污保持 eval 等待。
 3. 适配 Nemotron-CC/CLIMB 模型执行器和固定 Qwen token 计数，连接已完成去污的产物。
 4. 迁入 Marin 20 域训练/分配，连接 Curator Qwen `.bin/.idx` 与逐文档映射。
 5. 在 eval 和训练配置到位后，接入 CLIMB Proxy、评测、Predictor、验收及训练包发布。
 
 每次改变检测、清洗、标签、阈值、模型、tokenizer、域映射、采样或政策都新建版本。提交说明修改位置、行为变化、实际验证和仍未支持的执行器。测试脚本、测试数据、临时环境和运行输出保留在仓库外；验证后按约定清理，正式验收报告存入资产目录。
 
+新增组件先列出可复用的 NeMo 类或现有 recipe。只有来源契约、算法标准或审计语义不满足时，才增加薄适配/扩展 Stage，并说明差异。不能因为本机没有 Linux/CUDA 就用另一个执行器代替正式路径；应保留待验证状态。不得把自写的 Reader/Writer、模型推理循环、任务调度或通用去重算法包装成“复用 NeMo”。
+
 ## 10. 本次改造验证记录
+
+以下 29 项及 42 项是 v0.1 CPU 参考实现的历史记录；v0.2 已将它显式隔离为 `run-reference`。它们不构成 NeMo 原生执行、Marin 分布式适配或 GPU 集成通过的证据。
 
 2026-11-28 的临时 CPU 检查共 29 项通过，覆盖真实 JSONL/Parquet、原始行位置、历史不可覆盖、主动重跑与恢复、失败尝试、同应用并发提交、分片遗漏/重复/篡改、逐条回溯、Marin 包含率及来源豁免、Qwen token 权重分桶、20 域权重/曝光、eval 等待及 sealed manifest 字节校验。CLI 的 plan 与 validation-plan 输出检查通过，仓库提交前 hooks 通过。
 
@@ -319,6 +351,12 @@ Linux 管线集成时，在协调器分配 application/attempt 后，把该 Stag
 | 超大输入在容量检查前就可能开始全量哈希；非源码安装缺乏明确失败提示 | 先检查物理大小；协调器先验证 editable Git checkout |
 
 本轮只改项目 recipe、文档和指定图片的大小检查例外，未改 Curator 核心执行器或根依赖锁。已对照当前 `ProcessingStage`、`DocumentBatch.to_pyarrow()` 和 `FileGroupTask` 的源码接口；Linux worker、Ray/Xenna 和 CUDA 的实际执行仍待验证。正式去污、评分模型、20 域训练/分配、Qwen 训练、评测和 Predictor 驱动仍按上文标记等待或待集成。
+
+### v0.2：将正式执行交还 NeMo（2026-11-28）
+
+正式入口改为 NeMo `Pipeline.run` 和原生 Stage 组合；原有 CPU 执行器改名 `ReferencePipeline`，仅由 `run-reference` 调用。原生与参考模式进入运行记录、配方指纹和恢复校验，不能交叉恢复。Writer 委托原生 `ParquetWriter`，项目不再在正式路径直接调用自己的 Parquet 序列化实现。
+
+本轮 34 项检查通过：25 项覆盖共享适配、参考回归、收据、源码身份、模式隔离、CLI 与 eval 等待；9 项对照当前 fork 的原生构造参数和方法做静态接口检查。使用仓库外临时样例，未新增仓库测试文件。**没有执行 NeMo 的 Linux worker、Ray/Xenna 集成或 GPU 测试。** `plan` 保留 `linux_integration_validation_pending`；CPU 或静态检查不会把此状态改为通过。
 
 ## 11. 参考资料
 

@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from .artifacts import ArtifactStore
-from .pipeline import MainPipeline, load_config
+from .config import load_config
+from .pipeline import MainPipeline
 from .queries import compare_artifacts, trace_record
 from .validation import CHECKS, main_pipeline_plan, validation_plan
 
@@ -19,10 +20,16 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan", help="Describe implementation and evaluation gates without running models")
     plan.add_argument("--config", type=Path, required=True)
-    run = commands.add_parser("run", help="Execute the bounded coordinator and preserve every operation")
+    run = commands.add_parser("run", help="Execute the NeMo-native ingest/clean composition on Linux")
     run.add_argument("--config", type=Path, required=True)
-    run.add_argument("--until", choices=["normalize", "exact", "verify"], default="verify")
+    run.add_argument("--until", choices=["normalize", "clean"], default="clean")
     run.add_argument("--resume-run-id")
+    reference = commands.add_parser(
+        "run-reference", help="Run the bounded CPU golden reference, not the main pipeline"
+    )
+    reference.add_argument("--config", type=Path, required=True)
+    reference.add_argument("--until", choices=["normalize", "exact", "verify"], default="exact")
+    reference.add_argument("--resume-run-id")
     inspect = commands.add_parser("inspect", help="Verify a committed artifact and show its manifest")
     inspect.add_argument("--root", type=Path, required=True)
     inspect.add_argument("--artifact-id", required=True)
@@ -52,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(args.config, check_files=args.command != "plan")
             if args.command == "plan":
                 result = main_pipeline_plan(config)
+            elif args.command == "run-reference":
+                from .reference_pipeline import ReferencePipeline
+
+                result = ReferencePipeline(config, resume_run_id=args.resume_run_id).run(args.until)
             else:
                 result = MainPipeline(config, resume_run_id=args.resume_run_id).run(args.until)
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "curator-pretrain"
-version = "0.1.0"
-description = "Immutable pretraining data recipes for the Eabo-X Curator fork"
+version = "0.2.0"
+description = "NeMo-native pretraining recipes, provenance adapters and CPU golden references"
 requires-python = ">=3.12,<3.14"
 dependencies = ["numpy>=2", "pyarrow>=23,<24", "xxhash>=3.5", "pydantic>=2.8,<3"]
 
