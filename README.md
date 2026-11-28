@@ -11,9 +11,18 @@
 
 # NVIDIA NeMo Curator
 
-> **Pretraining pipeline:** See [主流程、追踪与组件验证规范](recipes/pretrain/README.md)
-> for this fork's four-stage data recipe, immutable snapshots, Marin dedup adapters,
-> new-data admission and component validation. Evaluation-dependent execution remains gated.
+## 🚀 预训练数据贡献入口 · Pretraining Pipeline
+
+基于 **NeMo Curator + Marin + CLIMB** 的四阶段主流程：**接入 → 清洗、去重与去污 → 质量评分 → Data Mix**。
+
+| 我想做什么 | 从这里开始 |
+| --- | --- |
+| **贡献新数据集**，或从同一 L1 产出新的清洗结果 L2 | [进入「数据与清洗结果」贡献路线 →](recipes/pretrain/README.md#data-contributors) |
+| **新增或替换组件**，接入主流程并完成验证 | [进入「组件」贡献路线 →](recipes/pretrain/README.md#component-contributors) |
+
+**[查看主流程图、运行范围与完整贡献指南 →](recipes/pretrain/README.md)**
+
+> **当前边界：** 正式入口使用 NeMo Stage 编排，Linux 集成与后续 Workflow 仍待验证/接入；正式 eval 未到位的步骤保持等待。
 
 **NeMo Curator helps ML engineers and data teams build repeatable, GPU-accelerated pipelines that load, filter, deduplicate, and transform large text, image, video, and audio datasets for AI training.** Run the same pipeline on a laptop or across a multi-node Ray cluster.
 

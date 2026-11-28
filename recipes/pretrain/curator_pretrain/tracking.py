@@ -21,12 +21,21 @@ class TrackedRun(ABC):
     def _run(self, until: str) -> dict[str, Any]:
         raise NotImplementedError
 
-    def __init__(self, config: dict[str, Any], *, execution_mode: str, resume_run_id: str | None = None):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        *,
+        execution_mode: str,
+        resume_run_id: str | None = None,
+        execution_context: dict[str, Any] | None = None,
+    ):
         self.config = config
         self.execution_mode = execution_mode
         execution = {"mode": execution_mode}
         if execution_mode.startswith("nemo_"):
             execution["executor_config"] = config.get("execution", {}).get("executor_config", {})
+        if execution_context is not None:
+            execution["contribution"] = execution_context
         if not (REPOSITORY / ".git").exists():
             msg = "Run the coordinator from an editable Git checkout so code and source snapshots can be captured"
             raise ContractError(msg)

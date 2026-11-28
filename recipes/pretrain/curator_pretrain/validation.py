@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from .config import validate_main_sources
 from .contracts import ContractError, EvalPendingError, require_eval
+from .extensions import ACTIVE_SLOTS, SLOTS
 
 CHECKS = {
     "tracking": [
@@ -145,16 +147,24 @@ def validation_plan(kind: str, eval_manifest: str | None = None) -> dict[str, An
     }
 
 
-def main_pipeline_plan(config: dict[str, Any]) -> dict[str, Any]:
+def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | None = None) -> dict[str, Any]:
+    if not input_artifacts:
+        validate_main_sources(config)
     eval_reference = None
     if config.get("eval_manifest"):
         eval_reference = require_eval(config["eval_manifest"])
     pending = "eval_pending" if eval_reference is None else "integration_pending"
     return {
         "execution_framework": "nemo_curator",
+        "source_submission_format": "parquet",
+        "data_storage_format": "parquet",
         "main_entrypoint": "run",
         "reference_entrypoint": "run-reference",
         "cpu_fallback": False,
+        "input_mode": "fixed_l1" if input_artifacts else "sources",
+        "input_artifacts": input_artifacts or [],
+        "extension_slots": {"active": sorted(ACTIVE_SLOTS), "reserved": sorted(SLOTS - ACTIVE_SLOTS)},
+        "configured_extensions": config.get("extensions", {}),
         "evaluation_status": pending,
         "stages": [
             {

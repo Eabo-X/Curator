@@ -60,6 +60,9 @@ def _merge_attributes(rows: list[dict[str, Any]], attributes: list[dict[str, Any
 
 class ReferencePipeline(TrackedRun):
     def __init__(self, config: dict[str, Any], *, resume_run_id: str | None = None):
+        if any(config.get("extensions", {}).values()):
+            msg = "Contributor extensions use the NeMo main pipeline; run-reference supports the built-in CPU profile only"
+            raise ContractError(msg)
         super().__init__(config, execution_mode="cpu_reference", resume_run_id=resume_run_id)
 
     def _normalize(self, source: dict[str, Any], raw: ArtifactRef) -> ArtifactRef:

@@ -1,12 +1,13 @@
 {
   "schema_version": "1.0",
   "execution": {"backend": "xenna", "executor_config": {}},
+  "extensions": {"modules": [], "cleaner": null, "after_clean": []},
   "tracking_root": "/mnt/shared/public/pretrain-data",
   "sources": [
     {
       "source_id": "replace_with_actual_source_key",
       "revision": null,
-      "files": ["/replace/with/actual/source.jsonl"],
+      "files": ["/replace/with/actual/source.parquet"],
       "text_field": "text",
       "id_field": "id",
       "language": null,

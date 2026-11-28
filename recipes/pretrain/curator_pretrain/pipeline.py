@@ -8,9 +8,12 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import REPOSITORY
+from .artifacts import ArtifactStore
+from .config import RECIPE_DIR, REPOSITORY, validate_main_sources
 from .contracts import ArtifactRef, ContractError, digest
+from .extensions import ACTIVE_SLOTS, resolve_extensions
 from .fragments import FragmentContext, adopt_fragments
+from .inputs import resolve_l1_inputs
 from .source_adapter import cleaned_level, nonempty_text, source_inventory
 from .tracking import TrackedRun
 
@@ -24,7 +27,15 @@ if TYPE_CHECKING:
 
 
 class MainPipeline(TrackedRun):
-    def __init__(self, config: dict[str, Any], *, resume_run_id: str | None = None):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        *,
+        resume_run_id: str | None = None,
+        input_artifacts: list[str] | None = None,
+    ):
+        if not input_artifacts:
+            validate_main_sources(config)
         if sys.platform != "linux":
             msg = (
                 "The main pipeline requires the Linux NeMo environment. CPU comparisons use run-reference explicitly."
@@ -41,7 +52,29 @@ class MainPipeline(TrackedRun):
             msg = "NeMo Curator and this editable recipe must use the same fork checkout"
             raise ContractError(msg)
         self.backend = config.get("execution", {}).get("backend", "xenna")
-        super().__init__(config, execution_mode=f"nemo_{self.backend}", resume_run_id=resume_run_id)
+        if Path(config["tracking_root"]).resolve().is_relative_to(REPOSITORY):
+            msg = "Contributor outputs must stay outside the source repository"
+            raise ContractError(msg)
+        self.components = resolve_extensions(config, RECIPE_DIR)
+        self.l1_refs = (
+            resolve_l1_inputs(
+                ArtifactStore(config["tracking_root"]),
+                input_artifacts,
+                maximum_records=config.get("limits", {}).get("max_records", 5000),
+                maximum_input_bytes=config.get("limits", {}).get("max_input_bytes", 67_108_864),
+            )
+            if input_artifacts
+            else ()
+        )
+        context = {
+            "input_artifacts": [ref.to_dict() for ref in self.l1_refs],
+            "components": {
+                slot: [binding.describe() for binding in self.components[slot]] for slot in sorted(self.components)
+            },
+        }
+        super().__init__(
+            config, execution_mode=f"nemo_{self.backend}", resume_run_id=resume_run_id, execution_context=context
+        )
 
     def run(self, until: str = "clean") -> dict[str, Any]:
         return super().run(until)
@@ -193,6 +226,9 @@ class MainPipeline(TrackedRun):
                     self._writer(snapshot, parent.artifact_id),
                 ],
             )
+            if snapshot.counts["data"] != self.store.verify(parent)["counts"]["data"]:
+                msg = "Map extensions must retain every record ID; use explicit rejection or split/merge contracts"
+                raise ContractError(msg)
             return {"level": "L2", "eligible_for_training": False, "decontamination_status": "eval_pending"}
 
         return self._execute(name, parameters, (parent,), apply)
@@ -202,22 +238,34 @@ class MainPipeline(TrackedRun):
         from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
         from nemo_curator.stages.text.modifiers.modifier import Modify
 
-        from .curator_stages import KEEP_FIELD, CleaningDecisionTap, MarinWhitespaceModifier
+        from .curator_stages import KEEP_FIELD, CleaningDecisionTap
         from .dedup import content_id
 
-        cap = self.config.get("dedup", {}).get("max_whitespace_run_chars", 128)
+        cleaner = self.components["cleaner"][0]
+        namespace = f"{source['source_id']}:{parent.artifact_id}"
         changed = self._map(
-            "nemo_clean_transform:" + source["source_id"],
+            "nemo_clean_transform:" + namespace,
             parent,
             [
-                Modify(modifier_fn=MarinWhitespaceModifier(cap)),
+                *cleaner.build(),
                 Score(score_fn=content_id, score_field="trace_content_hash"),
                 Modify(modifier_fn=cleaned_level, input_fields="level"),
             ],
-            {"max_whitespace_run_chars": cap},
+            {"component": cleaner.describe()},
         )
+        for index, component in enumerate(self.components["after_clean"]):
+            changed = self._map(
+                f"nemo_after_clean:{namespace}:{index}:{component.spec.name}@{component.spec.version}",
+                changed,
+                [
+                    *component.build(),
+                    Score(score_fn=content_id, score_field="trace_content_hash"),
+                    Modify(modifier_fn=cleaned_level, input_fields="level"),
+                ],
+                {"component": component.describe()},
+            )
         marked = self._map(
-            "nemo_clean_mark:" + source["source_id"],
+            "nemo_clean_mark:" + namespace,
             changed,
             [
                 Modify(modifier_fn=nonempty_text, input_fields="text", output_fields=KEEP_FIELD),
@@ -259,7 +307,7 @@ class MainPipeline(TrackedRun):
                 "decontamination_status": "eval_pending",
             }
 
-        return self._execute("nemo_clean_select:" + source["source_id"], {"rule": "nonempty_text"}, (marked,), apply)
+        return self._execute("nemo_clean_select:" + namespace, {"rule": "nonempty_text"}, (marked,), apply)
 
     def _merge(self, refs: tuple[ArtifactRef, ...]) -> ArtifactRef:
         from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
@@ -293,13 +341,19 @@ class MainPipeline(TrackedRun):
         if until not in {"normalize", "clean"}:
             msg = "The NeMo composition currently stops at normalize/clean; Marin dedup integration is pending"
             raise ContractError(msg)
-        sources = self.config["sources"]
+        sources = [] if self.l1_refs else self.config["sources"]
         if sum(Path(name).stat().st_size for source in sources for name in source["files"]) > self.max_input_bytes:
             msg = "Input exceeds the current coordinator byte bound"
             raise ContractError(msg)
         inventories = [source_inventory(source) for source in sources]
         normalized, cleaned = [], []
         with RayClient(include_dashboard=False):
+            if self.l1_refs:
+                normalized.extend(self.l1_refs)
+                if until == "clean":
+                    for index, ref in enumerate(self.l1_refs):
+                        source_id = self.store.verify(ref)["metadata"].get("source_id", f"fixed_l1_{index}")
+                        cleaned.append(self._clean({"source_id": source_id}, ref))
             for source, inventory in zip(sources, inventories, strict=True):
                 raw = self._ingest(source, inventory)
                 ref = self._normalize(source, raw)
@@ -314,4 +368,9 @@ class MainPipeline(TrackedRun):
             **result,
             "eligible_for_training": False,
             "next_stage": "marin_dedup_workflow" if until == "clean" else "clean",
+            "pending_extensions": {
+                slot: [f"{binding.spec.name}@{binding.spec.version}" for binding in bindings]
+                for slot, bindings in self.components.items()
+                if slot not in ACTIVE_SLOTS and bindings
+            },
         }
