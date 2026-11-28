@@ -11,6 +11,7 @@ from pathlib import Path
 from .artifacts import ArtifactStore
 from .config import RECIPE_DIR, load_config
 from .extensions import component_catalog
+from .incremental import build_update_plan
 from .pipeline import MainPipeline
 from .queries import compare_artifacts, trace_record
 from .validation import CHECKS, main_pipeline_plan, validation_plan
@@ -27,6 +28,11 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="Plan from a sealed normalized L1 artifact ID; repeat for multiple inputs",
     )
+    update = commands.add_parser(
+        "plan-update", help="Compare source files with a previous plan; do not execute or reuse stage outputs"
+    )
+    update.add_argument("--config", type=Path, required=True)
+    update.add_argument("--previous-plan", type=Path, help="JSON output saved from an earlier plan-update")
     run = commands.add_parser("run", help="Execute the NeMo-native ingest/clean composition on Linux")
     run.add_argument("--config", type=Path, required=True)
     run.add_argument("--until", choices=["normalize", "clean"], default="clean")
@@ -75,6 +81,9 @@ def main(argv: list[str] | None = None) -> int:
             result = validation_plan(args.kind, args.eval_manifest)
         elif args.command == "components":
             result = component_catalog(load_config(args.config, check_files=False, require_sources=False), RECIPE_DIR)
+        elif args.command == "plan-update":
+            previous = json.loads(args.previous_plan.read_text(encoding="utf-8")) if args.previous_plan else None
+            result = build_update_plan(load_config(args.config, require_sources=False), previous)
         else:
             fixed_l1 = args.from_l1 if args.command in {"plan", "run"} else []
             config = load_config(

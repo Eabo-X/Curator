@@ -145,6 +145,16 @@ python -m curator_pretrain run --config /absolute/path/main.json --until normali
 
 正文或原始 ID 含不可编码 Unicode 时逐记录隔离；附加字段使用 Parquet 内的可逆转义保留。文件级 Parquet 损坏可能使对应 attempt 失败，应检查失败事件与原始快照，不能把缺分片的结果继续提交。
 
+来源清单变化时，可先保存并比较两次只读计划：
+
+```bash
+python -m curator_pretrain plan-update --config /absolute/path/v1.json > /absolute/path/v1.plan.json
+python -m curator_pretrain plan-update --config /absolute/path/v2.json \
+  --previous-plan /absolute/path/v1.plan.json > /absolute/path/v2.plan.json
+```
+
+`plan-update` 重新计算当前文件的 SHA-256，报告 `new`、`unchanged`、`append`、`changed` 或 `removed`，并保持 `execution_status=not_started`。它不创建 artifact store，也不执行处理或批准产物复用。当前记录身份绑定整个来源快照，因此追加分片仍需要重新归一化该来源；`unchanged` 只表示可继续检查已有产物，`removed` 不删除历史文件或产物。两次计划应保存到不同文件。
+
 #### A4. 继续原生清洗，在真实执行边界停止
 
 在输入、配置、代码及依赖都未改变时，可继续同一次运行：

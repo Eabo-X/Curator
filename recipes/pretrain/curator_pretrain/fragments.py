@@ -108,9 +108,7 @@ def _parent_record_ids(snapshot: Snapshot, parent_id: str) -> set[str]:
     return identities
 
 
-def _validate_source_records(snapshot: Snapshot, parent_id: str, payload: Path) -> None:
-    parent_ref = next(ref for ref in snapshot.application.inputs if ref.artifact_id == parent_id)
-    provenance = snapshot.store.verify(parent_ref)["metadata"]
+def _validate_source_records(provenance: dict[str, Any], payload: Path) -> None:
     snapshot_id = provenance.get("source_snapshot_id")
     if not snapshot_id or not provenance.get("source_id"):
         msg = "Source normalization requires a declared raw source snapshot"
@@ -148,6 +146,17 @@ def _cached_parent_records(snapshot: Snapshot, parent_id: str, cache: dict[str, 
     return cache[parent_id]
 
 
+def _cached_source_provenance(
+    snapshot: Snapshot, parent_id: str, cache: dict[str, dict[str, Any]], reused: set[str]
+) -> dict[str, Any]:
+    if parent_id in cache:
+        reused.add(parent_id)
+    else:
+        parent_ref = next(ref for ref in snapshot.application.inputs if ref.artifact_id == parent_id)
+        cache[parent_id] = snapshot.store.verify(parent_ref)["metadata"]
+    return cache[parent_id]
+
+
 def adopt_fragments(  # noqa: C901
     snapshot: Snapshot,
     receipt_paths: list[Path],
@@ -163,6 +172,8 @@ def adopt_fragments(  # noqa: C901
     seen = set()
     seen_records: set[str] = set()
     parent_records: dict[str, set[str]] = {}
+    source_provenance: dict[str, dict[str, Any]] = {}
+    reused_source_parents: set[str] = set()
     receipts = []
     attempt_root = snapshot.work.parent.resolve()
     parents = {ref.artifact_id for ref in snapshot.application.inputs}
@@ -196,7 +207,8 @@ def adopt_fragments(  # noqa: C901
             raise ContractError(msg)
         parent_id = receipt["input_artifact_id"]
         if source_normalization:
-            _validate_source_records(snapshot, parent_id, payload)
+            provenance = _cached_source_provenance(snapshot, parent_id, source_provenance, reused_source_parents)
+            _validate_source_records(provenance, payload)
         elif not distinct <= _cached_parent_records(snapshot, parent_id, parent_records):
             msg = "Automatic passthrough lineage requires existing records in the declared parent data"
             raise ContractError(msg)
@@ -206,6 +218,9 @@ def adopt_fragments(  # noqa: C901
     if seen != expected_task_ids:
         msg = "Expected partitions are missing; incomplete results cannot be committed"
         raise ContractError(msg)
+    # Bound full-source scans while detecting changes during cached validation.
+    for parent_id in sorted(reused_source_parents):
+        snapshot.store.verify(next(ref for ref in snapshot.application.inputs if ref.artifact_id == parent_id))
     _json_new(snapshot.work / f"fragment_plan-{channel}.json", {"expected_task_ids": sorted(expected_task_ids)})
     _import_fragments(snapshot, receipts, channel, source_normalization=source_normalization)
 
