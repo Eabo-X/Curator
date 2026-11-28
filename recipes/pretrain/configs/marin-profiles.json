@@ -1,0 +1,111 @@
+{
+  "schema_version": "1.0",
+  "reference_commit": "e19b29901a8da95c5898d38973448ecf61509fa2",
+  "default_profile": "marin_default",
+  "defaults": {
+    "normalize": {
+      "text_conversion": "utf8_replace_else_str",
+      "max_whitespace_run_chars": 128,
+      "bare": false,
+      "drop_fields": [],
+      "dedup_mode": "exact"
+    },
+    "dedup": {
+      "minhash": {
+        "ngram_size": 5,
+        "num_perms": 286,
+        "num_bands": 26,
+        "seed": 42,
+        "text_cap_chars": 500000
+      },
+      "verification": {
+        "rule_version": "containment_ngram3_v2",
+        "ngram_size": 3,
+        "minimum_containment": 0.75,
+        "exact_scan_maximum": 256,
+        "probe_ngrams": 32,
+        "maximum_posting_length": 512,
+        "maximum_candidates": 32
+      },
+      "limits": {
+        "maximum_document_chars": 8388608,
+        "maximum_cluster_chars": 268435456,
+        "max_cluster_size": 100000
+      },
+      "keep_fuzzy_duplicates": false
+    },
+    "decontamination": {
+      "mode": "word_ngram",
+      "ngram_length": 13,
+      "stride": 0,
+      "paragraph_delimiter": "\n\n",
+      "overlap_threshold": 0.5,
+      "min_matched_features": 2,
+      "min_short_exact_tokens": 3,
+      "feature_hash": "blake2b_64_big_endian",
+      "estimated_feature_count": 50000000,
+      "false_positive_rate": 1e-09,
+      "common_features": {
+        "source_sample_docs": 5000,
+        "source_common_fraction": 0.005,
+        "source_common_min_abs": 5,
+        "global_sample_docs": 1000000,
+        "global_common_min_abs": 50,
+        "global_common_min_sources": 3,
+        "sample_order": "content_id_then_record_id"
+      }
+    }
+  },
+  "profiles": {
+    "marin_default": {
+      "version": "1",
+      "description": "Pinned Marin baseline, with complete provenance and rejection retention.",
+      "overrides": {}
+    },
+    "marin_keep_fuzzy": {
+      "version": "1",
+      "description": "Marin reference source policy: retain marked fuzzy duplicates; exact and decontamination still apply.",
+      "overrides": {
+        "dedup": {
+          "keep_fuzzy_duplicates": true
+        }
+      }
+    },
+    "marin_bare": {
+      "version": "1",
+      "description": "Drop heterogeneous auxiliary columns in the normalized view; raw bytes and source payload remain preserved.",
+      "overrides": {
+        "normalize": {
+          "bare": true
+        }
+      }
+    },
+    "marin_no_local_exact": {
+      "version": "1",
+      "description": "Explicit source normalization exception; global exact dedup still applies. Requires source-specific validation.",
+      "overrides": {
+        "normalize": {
+          "dedup_mode": "none"
+        }
+      }
+    }
+  },
+  "source_bindings": {
+    "biocollection/free_text_stream": "marin_keep_fuzzy",
+    "biocollection/instruction_stream": "marin_keep_fuzzy",
+    "biocorpus": "marin_keep_fuzzy",
+    "cp/data_provenance": "marin_keep_fuzzy",
+    "davinci-dev/ctx-native": "marin_keep_fuzzy",
+    "dna/functional-regions": "marin_keep_fuzzy",
+    "massive_function_calling": "marin_keep_fuzzy",
+    "nemotron_legal/globalcit": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_1/code_concepts": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_1/economics": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_1/formal_logic": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_1/multiple_choice": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_2/fact_seeking": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_2/generative": "marin_keep_fuzzy",
+    "nemotron_specialized_v1_2/multiple_choice": "marin_keep_fuzzy",
+    "swe-rebench-contree": "marin_keep_fuzzy"
+  }
+}

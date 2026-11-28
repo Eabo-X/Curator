@@ -125,8 +125,13 @@
 <rect x="106" y="2362" width="100" height="78" rx="14" fill="#e6f1f2" stroke="none" stroke-width="2"/>
 <text x="156" y="2418" font-size="50" font-weight="700" style="fill:#087a67" text-anchor="middle">04</text>
 <text x="240" y="2417" font-size="48" font-weight="700" style="fill:#123343" text-anchor="start">Data Mix · CLIMB Structure</text>
-<rect x="112" y="2472" width="1722" height="94" rx="18" fill="#f7faff" stroke="#cbdce8" stroke-width="2"/>
-<text x="973.0" y="2536.29" font-size="38" font-weight="700" style="fill:#123343" text-anchor="middle">L3 · 20 Semantic Domains + Qwen Tokenization</text>
+<rect x="112" y="2472" width="770" height="94" rx="18" fill="#f7faff" stroke="#cbdce8" stroke-width="2"/>
+<text x="497" y="2510" font-size="31" font-weight="700" style="fill:#123343" text-anchor="middle">L3 · Text Parquet（未分词）</text>
+<text x="497" y="2547" font-size="24" font-weight="400" style="fill:#506b7a" text-anchor="middle">已评分 + 20 域 · 原正文独立保留</text>
+<path d="M882 2519H954" fill="none" stroke="#087a67" stroke-width="4" marker-end="url(#green)"/>
+<rect x="954" y="2472" width="880" height="94" rx="18" fill="#e7f5ef" stroke="#a7d7c9" stroke-width="2"/>
+<text x="1394" y="2510" font-size="31" font-weight="700" style="fill:#123343" text-anchor="middle">L3 · Qwen Tokenized Parquet</text>
+<text x="1394" y="2547" font-size="24" font-weight="400" style="fill:#506b7a" text-anchor="middle">input_ids + token_count · 固定正文与 tokenizer 版本</text>
 <rect x="112" y="2636" width="380" height="162" rx="18" fill="#f7faff" stroke="#cbdce8" stroke-width="2"/>
 <text x="302.0" y="2709.08" font-size="36" font-weight="700" style="fill:#123343" text-anchor="middle">Mixture</text>
 <text x="302.0" y="2757.68" font-size="36" font-weight="700" style="fill:#123343" text-anchor="middle">Sampling</text>
@@ -141,7 +146,7 @@
 <path d="M492 2717H554" fill="none" stroke="#087a67" stroke-width="4" marker-end="url(#green)"/>
 <path d="M934 2717H996" fill="none" stroke="#087a67" stroke-width="4" marker-end="url(#green)"/>
 <path d="M1376 2717H1438" fill="none" stroke="#087a67" stroke-width="4" marker-end="url(#green)"/>
-<path d="M302 2566V2636" fill="none" stroke="#087a67" stroke-width="4" marker-end="url(#green)"/>
+<path d="M1394 2566V2600H302V2636" fill="none" stroke="#087a67" stroke-width="4" marker-end="url(#green)"/>
 <path d="M1480 2798V2840H302V2798" fill="none" stroke="#8060aa" stroke-width="4" stroke-dasharray="14 12" marker-end="url(#purple)"/>
 <text x="650" y="2888" font-size="28" font-weight="700" style="fill:#8060aa" text-anchor="start">Next Candidates · 下一轮候选</text>
 <rect x="1340" y="2880" width="494" height="76" rx="18" fill="#e7f5ef" stroke="#a7d7c9" stroke-width="2"/>
@@ -200,7 +205,7 @@
 <text x="112" y="3130" font-size="44" font-weight="700" style="fill:#123343" text-anchor="start">Artifact Tracking · Shared SSD</text>
 <text x="112" y="3185" font-size="33" font-weight="400" style="fill:#506b7a" text-anchor="start">Parquet · Manifest · SHA-256 · Lineage · Frozen Pool · Qwen Token Provenance</text>
 <rect x="64" y="3250" width="2752" height="68" rx="14" fill="#f2f6fa" stroke="none" stroke-width="2"/>
-<text x="112" y="3295" font-size="31" font-weight="700" style="fill:#506b7a" text-anchor="start">目标流程：当前可执行到 L0 / L1；正式 eval 及后续执行器仍有等待项</text>
+<text x="112" y="3295" font-size="31" font-weight="700" style="fill:#506b7a" text-anchor="start">去重接线待 GPU 验收 · Eval 待物化 · L3 正文与 Tokenized 双产物执行器待接</text>
 <rect x="64" y="3354" width="2752" height="220" rx="24" fill="#123343" stroke="none" stroke-width="2"/>
 <text x="112" y="3445" font-size="64" font-weight="700" style="fill:#ffffff" text-anchor="start">Training Package → Megatron-LM</text>
 <text x="112" y="3518" font-size="36" font-weight="400" style="fill:#d6e6ee" text-anchor="start">Mix Weights + Qwen Tokenizer + Domain References + Frozen Manifests</text>

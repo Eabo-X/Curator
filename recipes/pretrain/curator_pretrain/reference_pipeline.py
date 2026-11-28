@@ -19,6 +19,7 @@ from .dedup import (
     select_dedup_preview,
     verify_candidates,
 )
+from .profiles import common_policy, source_profile
 from .source_adapter import normalize_records
 from .source_adapter import read_raw_records as _read_raw
 from .source_adapter import source_inventory as _source_inventory
@@ -68,6 +69,7 @@ class ReferencePipeline(TrackedRun):
     def _normalize(self, source: dict[str, Any], raw: ArtifactRef) -> ArtifactRef:
         raw_manifest = self.store.verify(raw)
         provenance = raw_manifest["metadata"]
+        profile = source_profile(self.config, source["source_id"])
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             rows, errors = normalize_records(
@@ -75,33 +77,54 @@ class ReferencePipeline(TrackedRun):
                 source,
                 provenance,
                 self.max_records,
+                policy=profile["policy"]["normalize"],
+                profile=profile,
             )
+            excluded = [row for row in errors if row["normalization_outcome"] == "reject"]
+            errors = [row for row in errors if row["normalization_outcome"] == "error"]
+            if profile["policy"]["normalize"]["dedup_mode"] == "exact":
+                marks = {row["trace_record_id"]: row for row in mark_exact(rows)}
+                excluded.extend(
+                    {**row, "reason_code": "normalize_exact_duplicate"}
+                    for row in rows
+                    if marks[row["trace_record_id"]]["exact_duplicate"]
+                )
+                rows = [row for row in rows if not marks[row["trace_record_id"]]["exact_duplicate"]]
+            rows.sort(key=lambda row: (row["trace_content_hash"], row["trace_record_id"]))
             snapshot.write_rows("data", rows)
             snapshot.write_rows("errors", errors)
+            snapshot.write_rows("rejected", excluded)
             snapshot.write_rows(
                 "decisions",
                 [
                     {"trace_record_id": r["trace_record_id"], "decision": "error", "reason_code": r["reason_code"]}
                     for r in errors
+                ]
+                + [
+                    {"trace_record_id": r["trace_record_id"], "decision": "reject", "reason_code": r["reason_code"]}
+                    for r in excluded
                 ],
             )
             _lineage(snapshot, raw, rows)
             _lineage(snapshot, raw, errors, "errors")
+            _lineage(snapshot, raw, excluded, "rejected")
             return {
                 "level": "L1",
                 "normalization_status": "completed",
-                "input_records": len(rows) + len(errors),
+                "input_records": len(rows) + len(errors) + len(excluded),
                 "error_records": len(errors),
                 "source_id": source["source_id"],
+                "processing_profile": profile,
             }
 
         parameters = {
             key: source.get(key) for key in ("source_id", "text_field", "id_field", "language", "data_types")
         }
+        parameters["processing_profile"] = profile
         return self._execute("normalize:" + source["source_id"], parameters, (raw,), apply)
 
     def _clean(self, source: dict[str, Any], normalized: ArtifactRef) -> ArtifactRef:
-        cap = self.config.get("dedup", {}).get("max_whitespace_run_chars", 128)
+        cap = source_profile(self.config, source["source_id"])["policy"]["normalize"]["max_whitespace_run_chars"]
         if not isinstance(cap, int) or cap < 1:
             msg = "Whitespace cap must be a positive integer"
             raise ContractError(msg)
@@ -110,7 +133,13 @@ class ReferencePipeline(TrackedRun):
             rows, rejected, decisions = [], [], []
             for row in self.store.read_rows(normalized):
                 text = re.sub(r"\s{" + str(cap + 1) + r",}", lambda m: m.group(0)[:cap], row["text"])
-                result = {**row, "text": text, "trace_content_hash": content_id(text), "level": "L1"}
+                result = {
+                    **row,
+                    "text": text,
+                    "id": content_id(text),
+                    "trace_content_hash": content_id(text),
+                    "level": "L1",
+                }
                 keep = bool(text.strip())
                 (rows if keep else rejected).append(result)
                 decisions.append(
@@ -197,7 +226,7 @@ class ReferencePipeline(TrackedRun):
         )
         if until == "exact":
             return self._finish([exact_ref], "stopped_after_exact")
-        params = MinHashParams(**self.config.get("dedup", {}).get("minhash", {}))
+        params = MinHashParams(**common_policy(self.config)["dedup"]["minhash"])
 
         def minhash(snapshot: Snapshot) -> dict[str, Any]:
             rows = self.store.read_rows(exact_ref)
@@ -231,11 +260,14 @@ class ReferencePipeline(TrackedRun):
         candidate_ref = self._execute(
             "fuzzy_candidates", {"cc_backend": "bounded_union_find"}, (signature_ref,), fuzzy
         )
-        verify_params = ClusterDedupParams(**self.config.get("dedup", {}).get("verification", {}))
+        verify_policy = common_policy(self.config)["dedup"]
+        verify_params = ClusterDedupParams(**verify_policy["verification"])
 
         def verify(snapshot: Snapshot) -> dict[str, Any]:
             rows = self.store.read_rows(candidate_ref)
-            attrs = verify_candidates(rows, self.store.read_rows(candidate_ref, "attributes"), verify_params)
+            attrs = verify_candidates(
+                rows, self.store.read_rows(candidate_ref, "attributes"), verify_params, **verify_policy["limits"]
+            )
             snapshot.write_rows("data", _merge_attributes(rows, attrs))
             snapshot.write_rows("attributes", attrs)
             _lineage(snapshot, candidate_ref, rows)
@@ -246,7 +278,12 @@ class ReferencePipeline(TrackedRun):
                 "decontamination_status": "eval_pending",
             }
 
-        verified = self._execute("fuzzy_verify", verify_params.model_dump(), (candidate_ref,), verify)
+        verified = self._execute(
+            "fuzzy_verify",
+            {"verification": verify_params.model_dump(), "limits": verify_policy["limits"]},
+            (candidate_ref,),
+            verify,
+        )
 
         def preview(snapshot: Snapshot) -> dict[str, Any]:
             rows = self.store.read_rows(verified)

@@ -17,12 +17,16 @@
 
 | 我想做什么 | 从这里开始 |
 | --- | --- |
-| **贡献新数据集**，或从同一 L1 产出新的清洗结果 | [进入「数据与清洗结果」贡献路线 →](recipes/pretrain/README.md#data-contributors) |
+| **从 L0 开始贡献数据与派生结果**：接入、normalize、清洗、去重去污和后续操作 | [进入「数据与派生结果」贡献路线 →](recipes/pretrain/README.md#data-contributors) |
 | **新增或替换组件**，接入主流程并完成验证 | [进入「组件」贡献路线 →](recipes/pretrain/README.md#component-contributors) |
 
 **[查看主流程图、运行范围与完整贡献指南 →](recipes/pretrain/README.md)**
 
+**[每一步的参数定义与默认值 →](recipes/pretrain/PARAMETERS.md)** · [版本化 Marin profile →](recipes/pretrain/configs/marin-profiles.json) · [Eval 联合目录（待物化）→](recipes/pretrain/configs/decontamination-union-catalog.json)
+
 数据层级：**L0 原始 → L1 归一化 → L2 按原数据集与 eval 去重去污（无评分、无聚类）→ L3 评分＋聚类 → L4 专项高质量数据**。层级与四个流程阶段分别记录。
+
+**L3 保留正文与 Qwen tokenized 两份 Parquet 产物**；训练分词在评分和聚类完成后进行，tokenized 版固定引用原正文版本。
 
 > **当前边界：** 正式入口使用 NeMo Stage 编排，Linux 集成与后续 Workflow 仍待验证/接入；正式 eval 未到位的步骤保持等待。
 

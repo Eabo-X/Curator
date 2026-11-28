@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any
 
 from ._vendor.marin_cluster import ClusterDedupParams
-from .contracts import MARIN_COMMIT, ContractError, assert_level
+from .contracts import MARIN_COMMIT, ContractError, assert_level, file_sha256
 from .dedup import MinHashParams
+from .eval_catalog import DEFAULT_CATALOG, load_catalog
 from .extensions import SLOTS
 from .mix import DOMAIN_COUNT
+from .profiles import DEFAULT_PROFILES, common_policy, load_profiles, source_profile
 
 RECIPE_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY = RECIPE_DIR.parents[1]
@@ -20,7 +23,7 @@ MAX_BOUNDED_RECORDS = 100_000
 SECTION_KEYS = {
     "execution": {"backend", "executor_config"},
     "limits": {"max_records", "max_input_bytes"},
-    "dedup": {"reference_commit", "max_whitespace_run_chars", "minhash", "verification"},
+    "dedup": {"reference_commit", "max_whitespace_run_chars", "minhash", "verification", "reference_pool_artifact_id"},
     "quality": {
         "profile",
         "alternative_profile",
@@ -40,6 +43,16 @@ SECTION_KEYS = {
         "effective_token_budget",
         "seed",
         "maximum_exposure",
+    },
+    "tokenization": {
+        "input_level",
+        "tokenizer_id",
+        "tokenizer_revision",
+        "tokenizer_assets_sha256",
+        "add_special_tokens",
+        "append_eod",
+        "eod_token_id",
+        "truncate",
     },
 }
 
@@ -128,7 +141,7 @@ def _source_paths(source: dict[str, Any], folder: Path, physical_files: set[Path
 
 
 def _source_metadata(source: dict[str, Any]) -> None:
-    for name in ("revision", "language", "id_field", "upstream_level"):
+    for name in ("revision", "language", "id_field", "upstream_level", "processing_profile"):
         value = source.get(name)
         if value is not None and (not isinstance(value, str) or not value):
             msg = f"Source {name!r} must be a nonempty string or null"
@@ -145,7 +158,95 @@ def validate_main_sources(config: dict[str, Any]) -> None:
         raise ContractError(msg)
 
 
-def load_config(path: Path, *, check_files: bool = True, require_sources: bool = True) -> dict[str, Any]:  # noqa: C901
+def _freeze_dependencies(config: dict[str, Any], folder: Path) -> None:
+    profiles_path = (
+        Path(_config_path(config["processing_profiles"], folder))
+        if config.get("processing_profiles")
+        else DEFAULT_PROFILES
+    )
+    config["processing_profiles"] = str(profiles_path.resolve(strict=True))
+    config["resolved_processing_profiles"] = load_profiles(profiles_path)
+    catalog_path = (
+        Path(_config_path(config["eval_catalog"], folder)) if config.get("eval_catalog") else DEFAULT_CATALOG
+    )
+    config["eval_catalog"] = str(catalog_path.resolve(strict=True))
+    config["eval_catalog_sha256"] = load_catalog(catalog_path)["catalog_sha256"]
+    config["frozen_policy_files"] = {
+        "processing_profiles": _frozen_json(profiles_path, config["resolved_processing_profiles"]["file_sha256"]),
+        "eval_catalog": _frozen_json(catalog_path, config["eval_catalog_sha256"]),
+    }
+    config["tracking_root"] = _config_path(config["tracking_root"], folder)
+    if config.get("eval_manifest") is not None:
+        config["eval_manifest"] = _config_path(config["eval_manifest"], folder)
+        manifest_path = Path(config["eval_manifest"])
+        config["eval_manifest_sha256"] = file_sha256(manifest_path) if manifest_path.is_file() else None
+        if config["eval_manifest_sha256"]:
+            config["frozen_policy_files"]["eval_manifest"] = _frozen_json(
+                manifest_path, config["eval_manifest_sha256"]
+            )
+
+
+def _frozen_json(path: Path, expected_sha256: str) -> dict[str, str]:
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        msg = "A policy/catalog/manifest changed during configuration loading"
+        raise ContractError(msg)
+    return {"sha256": expected_sha256, "utf8_json": payload.decode("utf-8")}
+
+
+def _validate_dedup_settings(config: dict[str, Any]) -> None:
+    if config.get("dedup", {}).get("reference_commit", MARIN_COMMIT) != MARIN_COMMIT:
+        msg = "This recipe is pinned to a specific Marin reference"
+        raise ContractError(msg)
+    minhash = config.get("dedup", {}).get("minhash", {})
+    verification = config.get("dedup", {}).get("verification", {})
+    if (
+        not isinstance(minhash, dict)
+        or not isinstance(verification, dict)
+        or set(minhash) - set(MinHashParams.__dataclass_fields__)
+        or set(verification) - set(ClusterDedupParams.model_fields)
+    ):
+        msg = "Unknown dedup kernel parameter"
+        raise ContractError(msg)
+    MinHashParams(**minhash)
+    ClusterDedupParams(**verification)
+    policy = common_policy(config)
+    legacy_dedup = config.get("dedup", {})
+    for name in ("minhash", "verification"):
+        if name in legacy_dedup and legacy_dedup[name] != policy["dedup"][name]:
+            msg = "Dedup settings disagree with the versioned processing profile; edit the profile as one policy"
+            raise ContractError(msg)
+    if (
+        legacy_dedup.get("max_whitespace_run_chars", policy["normalize"]["max_whitespace_run_chars"])
+        != policy["normalize"]["max_whitespace_run_chars"]
+    ):
+        msg = "Whitespace cap belongs to normalize; legacy dedup setting disagrees with the profile"
+        raise ContractError(msg)
+
+
+def _validate_downstream_settings(config: dict[str, Any]) -> None:
+    if config.get("domains", {}).get("semantic_domains", DOMAIN_COUNT) != DOMAIN_COUNT:
+        msg = "The agreed main pipeline uses exactly twenty semantic domains"
+        raise ContractError(msg)
+    if config.get("quality", {}).get("bucket_method", "percentile") != "percentile":
+        msg = "The main quality policy uses percentile buckets"
+        raise ContractError(msg)
+    tokens = config.get("tokenization", {})
+    if (
+        tokens.get("input_level", "L3") != "L3"
+        or not isinstance(tokens.get("tokenizer_id", "Qwen/"), str)
+        or not tokens.get("tokenizer_id", "Qwen/").startswith("Qwen/")
+        or tokens.get("truncate", False) is not False
+    ):
+        msg = "Training tokenization consumes complete L3 documents with a Qwen tokenizer; truncation needs a separate derived-data experiment"
+        raise ContractError(msg)
+    for key in ("add_special_tokens", "append_eod"):
+        if key in tokens and not isinstance(tokens[key], bool):
+            msg = "Tokenization special-token and EOD switches must be booleans"
+            raise ContractError(msg)
+
+
+def load_config(path: Path, *, check_files: bool = True, require_sources: bool = True) -> dict[str, Any]:
     path = path.resolve(strict=True)
     config = json.loads(path.read_text(encoding="utf-8"))
     allowed = {
@@ -160,6 +261,9 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
         "quality",
         "domains",
         "mix",
+        "processing_profiles",
+        "eval_catalog",
+        "tokenization",
     }
     if not isinstance(config, dict) or set(config) - allowed or config.get("schema_version") != "1.0":
         msg = "Unknown configuration keys or schema_version"
@@ -169,9 +273,7 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
         raise ContractError(msg)
     config.setdefault("sources", [])
     _validate_sections(config)
-    config["tracking_root"] = _config_path(config["tracking_root"], path.parent)
-    if config.get("eval_manifest") is not None:
-        config["eval_manifest"] = _config_path(config["eval_manifest"], path.parent)
+    _freeze_dependencies(config, path.parent)
     if not isinstance(config["sources"], list):
         msg = "sources must be a list"
         raise ContractError(msg)
@@ -186,6 +288,7 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
             "language",
             "data_types",
             "upstream_level",
+            "processing_profile",
         }
         if (
             not isinstance(source, dict)
@@ -202,26 +305,8 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
             raise ContractError(msg)
         names.add(source["source_id"])
         _source_metadata(source)
+        source_profile(config, source["source_id"])
         _source_paths(source, path.parent, physical_files, check_files=check_files)
-    if config.get("dedup", {}).get("reference_commit", MARIN_COMMIT) != MARIN_COMMIT:
-        msg = "This recipe is pinned to a specific Marin reference"
-        raise ContractError(msg)
-    minhash = config.get("dedup", {}).get("minhash", {})
-    verification = config.get("dedup", {}).get("verification", {})
-    if (
-        not isinstance(minhash, dict)
-        or not isinstance(verification, dict)
-        or set(minhash) - set(MinHashParams.__dataclass_fields__)
-        or set(verification) - set(ClusterDedupParams.model_fields)
-    ):
-        msg = "Unknown dedup kernel parameter"
-        raise ContractError(msg)
-    MinHashParams(**minhash)
-    ClusterDedupParams(**verification)
-    if config.get("domains", {}).get("semantic_domains", DOMAIN_COUNT) != DOMAIN_COUNT:
-        msg = "The agreed main pipeline uses exactly twenty semantic domains"
-        raise ContractError(msg)
-    if config.get("quality", {}).get("bucket_method", "percentile") != "percentile":
-        msg = "The main quality policy uses percentile buckets"
-        raise ContractError(msg)
+    _validate_dedup_settings(config)
+    _validate_downstream_settings(config)
     return config

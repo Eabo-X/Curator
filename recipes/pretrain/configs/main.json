@@ -1,41 +1,66 @@
 {
   "schema_version": "1.0",
-  "execution": {"backend": "xenna", "executor_config": {}},
-  "extensions": {"modules": [], "cleaner": null, "after_clean": []},
+  "execution": {
+    "backend": "xenna",
+    "executor_config": {}
+  },
+  "extensions": {
+    "modules": [],
+    "cleaner": null,
+    "after_clean": []
+  },
   "tracking_root": "/mnt/shared/public/pretrain-data",
   "sources": [
     {
       "source_id": "replace_with_actual_source_key",
       "revision": null,
-      "files": ["/replace/with/actual/source.parquet"],
+      "files": [
+        "/replace/with/actual/source.parquet"
+      ],
       "text_field": "text",
       "id_field": "id",
       "language": null,
-      "data_types": ["web"],
-      "upstream_level": null
+      "data_types": [
+        "web"
+      ],
+      "upstream_level": null,
+      "processing_profile": null
     }
   ],
-  "limits": {"max_records": 5000, "max_input_bytes": 67108864},
+  "limits": {
+    "max_records": 5000,
+    "max_input_bytes": 67108864
+  },
   "dedup": {
     "reference_commit": "e19b29901a8da95c5898d38973448ecf61509fa2",
-    "max_whitespace_run_chars": 128,
-    "minhash": {"ngram_size": 5, "num_perms": 286, "num_bands": 26, "seed": 42, "text_cap_chars": 500000},
-    "verification": {
-      "rule_version": "containment_ngram3_v2",
-      "ngram_size": 3,
-      "minimum_containment": 0.75,
-      "exact_scan_maximum": 256,
-      "probe_ngrams": 32,
-      "maximum_posting_length": 512,
-      "maximum_candidates": 32
-    }
+    "reference_pool_artifact_id": null
   },
   "eval_manifest": null,
   "quality": {
     "profile": "nemotron_cc",
     "alternative_profile": "climb_fasttext",
     "bucket_method": "percentile",
-    "percentiles": [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95],
+    "percentiles": [
+      5,
+      10,
+      15,
+      20,
+      25,
+      30,
+      35,
+      40,
+      45,
+      50,
+      55,
+      60,
+      65,
+      70,
+      75,
+      80,
+      85,
+      90,
+      95
+    ],
     "reference_pool_artifact_id": null,
     "scoring_model_revisions": null,
     "tokenizer_id": "Qwen/Qwen3.5-0.8B-Base",
@@ -49,12 +74,29 @@
     "mapping_artifact_id": null
   },
   "mix": {
-    "structure": ["mixture_sampling", "proxy_training", "evaluation", "predictor_and_selection"],
+    "structure": [
+      "mixture_sampling",
+      "proxy_training",
+      "evaluation",
+      "predictor_and_selection"
+    ],
     "initialization": "fixed_base_cpt",
     "base_checkpoint": null,
     "base_checkpoint_revision": null,
     "effective_token_budget": null,
     "seed": 42,
     "maximum_exposure": 4.0
+  },
+  "processing_profiles": null,
+  "eval_catalog": null,
+  "tokenization": {
+    "input_level": "L3",
+    "tokenizer_id": "Qwen/Qwen3.5-0.8B-Base",
+    "tokenizer_revision": null,
+    "tokenizer_assets_sha256": null,
+    "add_special_tokens": false,
+    "append_eod": true,
+    "eod_token_id": null,
+    "truncate": false
   }
 }

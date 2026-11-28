@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
 
-from .contracts import LEVEL_SCHEMA_VERSION, ContractError, digest, file_sha256
+from .contracts import (
+    L3_ATTRIBUTE_COLUMNS,
+    LEVEL_SCHEMA_VERSION,
+    PROTECTED_COLUMNS,
+    ContractError,
+    digest,
+    file_sha256,
+)
 from .dedup import content_id
 
 if TYPE_CHECKING:
@@ -66,12 +73,17 @@ def read_raw_records(folder: Path, files: list[dict[str, Any]]) -> Iterator[tupl
                         yield locator, row, None
 
 
-def normalize_records(
+def normalize_records(  # noqa: PLR0913
     records: Iterator[tuple[dict[str, Any], Any, str | None]],
     source: dict[str, Any],
     provenance: dict[str, Any],
     maximum_records: int,
+    *,
+    policy: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    apply_text_policy: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    policy = policy or {"bare": False, "drop_fields": [], "max_whitespace_run_chars": 128}
     rows, errors = [], []
     for locator, payload, error in records:
         if len(rows) + len(errors) >= maximum_records:
@@ -88,27 +100,59 @@ def normalize_records(
             "source_payload_json": json.dumps(payload, ensure_ascii=True, default=str),
         }
         text = payload.get(source.get("text_field", "text")) if isinstance(payload, dict) else None
-        if error or not isinstance(text, str):
-            errors.append({**base, "reason_code": error or "missing_or_nonstring_text"})
+        if error or not isinstance(payload, dict):
+            errors.append({**base, "reason_code": error or "invalid_record", "normalization_outcome": "error"})
             continue
-        original_id = payload.get(source.get("id_field", "id"))
+        if text is None:
+            errors.append({**base, "reason_code": "empty_text", "normalization_outcome": "reject"})
+            continue
+        text = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else str(text)
+        if not text.strip():
+            errors.append({**base, "reason_code": "empty_text", "normalization_outcome": "reject"})
+            continue
+        if apply_text_policy:
+            text = limit_whitespace(text, policy["max_whitespace_run_chars"])
+        original_value = payload.get(source.get("id_field", "id"))
+        original_id = original_value
         original_id = str(original_id) if original_id is not None else None
         try:
             hashed_text = content_id(text)
             if original_id is not None:
                 original_id.encode("utf-8")
         except UnicodeEncodeError:
-            errors.append({**base, "reason_code": "invalid_unicode_fields"})
+            errors.append({**base, "reason_code": "invalid_unicode_fields", "normalization_outcome": "error"})
             continue
+        replaced = (
+            PROTECTED_COLUMNS
+            | L3_ATTRIBUTE_COLUMNS
+            | {source.get("id_field", "id"), source.get("text_field", "text"), "source_id", "input_ids", "token_count"}
+        )
+        auxiliary = (
+            {}
+            if policy["bare"]
+            else {
+                key: value
+                for key, value in payload.items()
+                if key not in replaced and key not in policy["drop_fields"]
+            }
+        )
         rows.append(
             {
+                **auxiliary,
                 **base,
+                "id": hashed_text,
+                "source_id": original_value,
                 "trace_source_record_id": original_id,
-                "trace_source_revision": source.get("revision"),
+                "trace_source_revision": provenance.get("revision", source.get("revision")),
                 "text": text,
                 "trace_content_hash": hashed_text,
                 "language": source.get("language"),
                 "data_types": source.get("data_types", ["other"]),
+                "trace_processing_profile": profile["name"] if profile else "marin_default",
+                "trace_processing_profile_sha256": profile["policy_sha256"] if profile else None,
+                "trace_keep_fuzzy_duplicates": profile["policy"]["dedup"]["keep_fuzzy_duplicates"]
+                if profile
+                else False,
             }
         )
     return rows, errors

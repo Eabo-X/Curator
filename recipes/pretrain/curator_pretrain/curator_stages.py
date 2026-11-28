@@ -39,12 +39,14 @@ def write_native_fragment(
             table = table.set_column(table.schema.get_field_index(name), name, pc.cast(table[name], types[name]))
     if context.channel == "data":
         validate_tracing_columns(table)
-        if "text" not in table.column_names:
-            msg = "A text shard cannot omit its document text"
+        if not {"text", "input_ids"} & set(table.column_names):
+            msg = "A document shard needs text or tokenized input_ids"
             raise ContractError(msg)
     folder = new_fragment_folder(context)
-    writer = ParquetWriter(path=str(folder), mode="error", write_kwargs={"compression": "zstd"})
     payload = folder / "data.parquet"
+    if payload.exists():
+        raise FileExistsError(payload)
+    writer = ParquetWriter(path=str(folder), mode="ignore", write_kwargs={"compression": "zstd"})
     writer.write_data(DocumentBatch(dataset_name=batch.dataset_name, data=table), str(payload))
     return seal_fragment(context, partition_id, payload, framework_task_id=framework_task_id)
 
@@ -56,10 +58,13 @@ class TrackedParquetShardWriter(ProcessingStage[DocumentBatch, FileGroupTask]):
     attempt_id: str
     input_artifact_id: str
     channel: str = "data"
+    representation: str = "text"
     name: str = "project_tracked_parquet_shard_writer"
 
     def inputs(self) -> tuple[list[str], list[str]]:
-        return ["data"], sorted(PROTECTED_COLUMNS | {"text"})
+        return ["data"], sorted(
+            PROTECTED_COLUMNS | ({"input_ids"} if self.representation == "tokenized" else {"text"})
+        )
 
     def outputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -103,6 +108,7 @@ class SourceNormalizationReader(BaseFileReader):
     raw_root: str
     context: FragmentContext
     maximum_records: int
+    profile: dict[str, Any]
     allow_empty: bool = True
     name: str = "project_source_normalization_reader"
 
@@ -146,11 +152,22 @@ class SourceNormalizationReader(BaseFileReader):
             if path.suffix == ".parquet"
             else read_raw_records(Path(self.raw_root), [item])
         )
-        rows, errors = normalize_records(records, self.source, self.provenance, self.maximum_records)
+        rows, excluded = normalize_records(
+            records,
+            self.source,
+            self.provenance,
+            self.maximum_records,
+            policy=self.profile["policy"]["normalize"],
+            profile=self.profile,
+            apply_text_policy=False,
+        )
+        errors = [row for row in excluded if row["normalization_outcome"] == "error"]
+        rejected = [row for row in excluded if row["normalization_outcome"] == "reject"]
         metadata = dict(task._metadata)
         for channel, values in (
             ("errors", errors),
-            ("decisions", [{**row, "decision": "error"} for row in errors]),
+            ("rejected", rejected),
+            ("decisions", [{**row, "decision": row["normalization_outcome"]} for row in excluded]),
         ):
             context = FragmentContext(
                 self.context.attempt_root,
@@ -172,10 +189,11 @@ class SourceNormalizationReader(BaseFileReader):
 @dataclass
 class CleaningDecisionTap(ProcessingStage[DocumentBatch, DocumentBatch]):
     context: FragmentContext
+    reason_field: str | None = None
     name: str = "project_cleaning_decision_tap"
 
     def inputs(self) -> tuple[list[str], list[str]]:
-        return ["data"], ["trace_record_id", KEEP_FIELD]
+        return ["data"], ["trace_record_id", KEEP_FIELD, *([self.reason_field] if self.reason_field else [])]
 
     def outputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -185,9 +203,11 @@ class CleaningDecisionTap(ProcessingStage[DocumentBatch, DocumentBatch]):
             {
                 "trace_record_id": row["trace_record_id"],
                 "decision": "keep" if row[KEEP_FIELD] else "reject",
-                "reason_code": "nonempty_text" if row[KEEP_FIELD] else "empty_text",
+                "reason_code": row[self.reason_field]
+                if self.reason_field
+                else ("nonempty_text" if row[KEEP_FIELD] else "empty_text"),
             }
-            for row in batch.to_pyarrow().select(["trace_record_id", KEEP_FIELD]).to_pylist()
+            for row in batch.to_pyarrow().select(self.inputs()[1]).to_pylist()
         ]
         receipt = write_native_fragment(
             self.context,
@@ -197,3 +217,76 @@ class CleaningDecisionTap(ProcessingStage[DocumentBatch, DocumentBatch]):
         )
         batch._metadata = {**batch._metadata, "project_decisions_receipt": str(receipt)}
         return batch
+
+
+@dataclass
+class AttributeJoinStage(ProcessingStage[DocumentBatch, DocumentBatch]):
+    """Bounded keyed join for tracking adapters; never computes detection rules."""
+
+    attributes: list[dict[str, Any]]
+    name: str = "project_attribute_join"
+
+    def __post_init__(self) -> None:
+        super().__init__()
+        self.mapping = {row["trace_record_id"]: row for row in self.attributes}
+        if len(self.mapping) != len(self.attributes):
+            msg = "Joined attribute identities must be unique"
+            raise ContractError(msg)
+        self.columns = list(dict.fromkeys(key for row in self.attributes for key in row if key != "trace_record_id"))
+        if not self.attributes:
+            self.columns = [KEEP_FIELD, "trace_selection_reason"]
+        if set(self.columns) & PROTECTED_COLUMNS:
+            msg = "Attribute joins cannot replace protected document identity or level columns"
+            raise ContractError(msg)
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], ["trace_record_id"]
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], self.columns
+
+    def process(self, batch: DocumentBatch) -> DocumentBatch:
+        table = batch.to_pyarrow()
+        ids = table["trace_record_id"].to_pylist()
+        if not set(ids) <= set(self.mapping):
+            msg = "Attributes must cover every input record ID"
+            raise ContractError(msg)
+        for name in self.columns:
+            all_values = [row.get(name) for row in self.attributes]
+            value_type = (
+                pa.array(all_values).type if self.attributes else (pa.bool_() if name == KEEP_FIELD else pa.string())
+            )
+            array = pa.array([self.mapping[identity].get(name) for identity in ids], type=value_type)
+            index = table.schema.get_field_index(name)
+            table = table.set_column(index, name, array) if index >= 0 else table.append_column(name, array)
+        return DocumentBatch(
+            data=table,
+            dataset_name=batch.dataset_name,
+            _metadata=batch._metadata,
+            _stage_perf=batch._stage_perf,
+        )
+
+
+@dataclass
+class EvalFeatureStage(ProcessingStage[DocumentBatch, DocumentBatch]):
+    entry: dict[str, Any]
+    policy: dict[str, Any]
+    name: str = "marin_eval_features"
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], [self.entry["text_field"], self.entry["record_id_field"]]
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], ["hash", "target_id", "eval_id"]
+
+    def process(self, batch: DocumentBatch) -> DocumentBatch:
+        from .decontamination import eval_feature_rows
+
+        rows = list(eval_feature_rows(batch.to_pyarrow().to_pylist(), self.entry, self.policy))
+        schema = pa.schema([("hash", pa.uint64()), ("target_id", pa.string()), ("eval_id", pa.string())])
+        return DocumentBatch(
+            data=pa.Table.from_pylist(rows, schema=schema),
+            dataset_name=batch.dataset_name,
+            _metadata=batch._metadata,
+            _stage_perf=batch._stage_perf,
+        )

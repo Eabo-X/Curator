@@ -2,10 +2,10 @@
 
 本指南面向两类贡献者：
 
-- **贡献数据与清洗结果**：接入一个新数据集，或从同一个 L1 用不同方法生成候选清洗结果，再分别完成去重、去污与后续验证。
+- **贡献数据与派生结果**：从 L0 开始接入、重新 normalize、生成清洗候选，或沿后续边界贡献去重去污、评分、聚类和 tokenized 结果；每一步有独立输入、输出和验收。
 - **贡献组件**：实现或替换 Adapter、Cleaner、Dedup、Decontamination、Scorer、Clustering、Tokenizer、Data Mix 或追踪组件。
 
-先完成与你的任务对应的路线。需要查参数时，跳到文末的组件参数参考；需要新增代码时，使用第二类贡献路线的接口与验证规范。
+先完成与你的任务对应的路线。**逐步参数定义与默认值集中见 [PARAMETERS.md](PARAMETERS.md)，可执行语义配置集中见 [marin-profiles.json](configs/marin-profiles.json)**；质量和 Mix 的共用参考在本文末尾。需要新增代码时，使用第二类贡献路线的接口与验证规范。
 
 本项目以 NVIDIA NeMo Curator 的组件与执行器为基础，Marin 提供去重、去污和聚类标准，CLIMB 提供 Data Mix 结构。`curator_pretrain` 是项目的配方、追踪与必要适配层；正式计算通过 NeMo Stage 编排。
 
@@ -27,6 +27,8 @@
 
 质量评分与聚类的中间结果保存为 **attributes 产物**，引用同一 L2，不授予 `level`，不把“已评分但未聚类”写成 L2。两项都齐备后才与正文合成 L3。模型、tokenizer、质量桶、域编号和训练准入状态分别记录。
 
+**正式训练分词从联合 L3 开始。L3 同时保留未 tokenized 的 `representation=text` 正文版，以及从它派生的 `representation=tokenized` Qwen token 表版。** 两份均用 Parquet，后者指向前者的固定产物 ID，保留同一文档、评分和域，不因分词升级为 L4。为质量 percentile 临时计算 Qwen 长度，只产生未分级的计数属性，不提前发布训练 tokenized 语料。
+
 **数据存储统一使用 Parquet。** L0 原始 Parquet 文件按字节封存；L1–L4、质量分数、桶号、域分配、token 表、排除记录、错误记录、逐条决定和 lineage 等数据表，均以 `.parquet` 分片保存。配置、manifest、校验清单和提交标记属于运行控制元数据，保留各自格式，不用于承载样本数据。
 
 Megatron-LM 训练读取边界可能需要 `.bin/.idx`；正式数据版本仍保存为 Parquet。若训练器要求二进制索引，在该边界按需生成可重建缓存，并记录其 Parquet 输入版本。这一转换出口尚未接入。
@@ -35,14 +37,18 @@ Megatron-LM 训练读取边界可能需要 `.bin/.idx`；正式数据版本仍�
 | --- | --- | --- |
 | 封存原始 L0 | `run --until ingest` | 只封存原始文件和来源，不进行 normalize；仍要求已准备好的同一 fork Linux 环境 |
 | 正式接入 Parquet、归一化 | `run --until normalize`；NeMo `Pipeline`、`FilePartitioningStage`、`BaseFileReader` 扩展及 `ParquetReaderStage` | 原生接线已写入；需要已有 Linux NeMo 环境，实际 Linux 集成待验证 |
-| 正式清洗、标记非空、保留/拒绝及合流 | `run --until clean`；NeMo `Modify`、`Score`、`Filter`、`ParquetWriter` | 当前正式停止点；尚未完成去重、去污，输出不可作为训练 Pool |
+| 正式清洗、标记非空、保留/拒绝及合流 | `run --until clean`；NeMo `Modify`、`Score`、`Filter`、`ParquetWriter` | 输出仍为 L1；实际 Linux 集成待验证，不作为训练 Pool |
+| Marin 规则的跨源去重 | `run --until dedup`；扩展原生 Exact Workflow、Marin kernel 的 MinHash/LSH Stage、原生 cuGraph CC 和 containment 适配 | 必须配置固定参考 Pool；接线已写入，Linux/GPU 集成待验证；未去污仍为 L1 |
+| Marin 规则的正式去污 | `run --until decontam`；原生 Reader/Modify/Score/Filter/Writer＋Marin 特征内核 | 必须有覆盖 379 项联合目录的 sealed 实际 eval；当前材料未到，保持等待，未运行正式去污 |
 | 有界精确标记与模糊去重对照 | `run-reference --until exact/verify` | 只作 CPU/算法参考；`verify` 还需固定 Marin 的 `dupekit` 后端，不等于正式 NeMo Workflow 已接入 |
-| 固定 L1 产出不同清洗结果 | `run --from-l1 <artifact_id> --until clean`，配方选择注册的 cleaner | 产出 L1-A/L1-B；两边分别完成去重去污后才是 L2-A/L2-B，后续执行器待接 |
+| 固定 L0 或 L1 产出新派生版本 | `run --from-l0 <id> --until normalize` 或 `--from-l1 <id> --until clean/dedup/decontam` | L0 可重新 normalize；L1 可生成独立清洗候选。两边分别完成 dedup/decontam 才成为 L2-A/L2-B |
 | 查看并选择贡献组件 | `components --config ...`；`ComponentSpec` / `register_component` / `extensions` | 清洗与 `after_clean` 已接线；后续 slot 仅登记，等待对应 Workflow |
-| 正式去重、去污、模型评分、域构建、训练搜索与入池发布 | 完整项目执行入口待接 | 复用现有组件并接入项目标准；涉及正式 eval 的工作等待评测集 |
+| 模型评分、域构建、L3 两种表示、训练搜索与入池发布 | 模型/训练适配尚待接入 | 接口、部分内核和提交契约已有；不因配置存在而宣称已执行或验收 |
 | 查看验证要求 | `validation-plan --kind ...` | 只生成检查计划，不执行验证、不判定通过 |
 
 本项目包要求 Python 3.12 或 3.13；正式 `run` 需要 Linux，并检查 NeMo 与本 recipe 来自同一 fork checkout。缺少 NeMo 时直接报错，不回退到 `run-reference`。CPU 参考回归和源码接口检查不代表 Ray、Xenna 或 GPU 已经运行通过。
+
+默认 normalize 包含源内 exact，使用原生 GPU 去重，因此需准备该 fork 的 `deduplication_cuda12` extra 与匹配 CUDA/RAPIDS；不是只装 `text_cpu` 即可。Fuzzy 还需按固定 Marin checkout 构建 dupekit。依赖继续属于可选功能族，不加入 recipe 的无条件依赖；不会为了在本机执行而替换成另一套 CPU 正式算法。
 
 先按根仓库说明在已有 Linux 环境安装当前 fork 的 NeMo，再从同一 Git checkout 安装项目入口。仅安装本目录不会自动准备完整 NeMo/CUDA 环境：
 
@@ -60,15 +66,28 @@ python -m curator_pretrain --help
 
 <a id="data-contributors"></a>
 
-## 第一类贡献：数据与清洗结果
+## 第一类贡献：从 L0 开始贡献数据与派生结果
 
-这一类贡献有两种起点。**新来源从 L0 封存并 normalize 到 L1；新清洗方法从一个固定、已有的 L1 产物开始。** 两者最终都需要完成去重、去污、评分、聚类和相应验收，才能成为后续训练 Pool 的候选。
+这一类贡献覆盖 **L0 起的任何数据操作**。新来源先封存 L0；改 normalize 从相同 L0 分叉；改 Cleaner 从相同 L1 分叉；dedup/decontam 在固定背景 Pool 和 eval 下独立产出；评分/聚类先产生 L2 的未分级属性，再联合为 L3；训练分词从 L3 正文派生另一份 L3 tokenized。若还要新增实现代码，转到第二类组件路线，而不是另写一条绕开主线的执行器。
+
+| 贡献操作 | 固定输入 → 输出 | 当前调用与下一道门槛 |
+| --- | --- | --- |
+| 接入/归档 | 原始 Parquet → L0 | `--until ingest`；其他原文件的可逆归档 Adapter 待接 |
+| 修改字段映射或 normalize profile | 同一个 L0 → 独立 L1-A/L1-B | `--from-l0 <id> --until normalize`；对照正文、内容 ID、保留/排除与来源还原 |
+| 修改清洗方法 | 同一个 L1 → 独立清洗后 L1-A/L1-B | 路线 B；分别继续同一 dedup/decontam/quality/domain 政策 |
+| 跨源去重 | 清洗后 L1＋固定参考 Pool → 去重后 L1 | `--until dedup`；保存 exact/fuzzy 证据，等待 eval 去污 |
+| 去污染 | 去重后数据＋完整实际 eval → 未评分/聚类 L2 | `--until decontam`；当前 eval 待物化，不执行 |
+| 评分、分桶、域构建 | 固定 L2 → 两种未分级属性 → L3 正文 | 执行器待接；改变 classifier/domain 先走对应组件验证 |
+| 训练分词 | 固定 L3 正文 → L3 tokenized Parquet | 资产与表示契约已定义，Qwen Stage 待接；保留原正文版 |
+| 构建配方 | 固定 L3 tokenized＋库存 → CLIMB 候选/训练报告 | 训练评测适配待接；预测配方还需实际复训验证 |
+
+每行的语义超参数、单位、默认值和改变的影响均在 [PARAMETERS.md](PARAMETERS.md)；来源差异由具名 profile 控制。已保留的产物不改写，任何操作变化都建立独立派生版本。
 
 ### 路线 A：贡献一个新数据集
 
 #### A1. 准备输入文件与来源说明
 
-新增来源提交 Parquet 文件，正文列必须是字符串。例如，`input.parquet` 可以包含以下字段：
+新增来源提交 Parquet 文件，建议提供字符串正文。其他非空值按 Marin 的文本转换规则处理，详见参数文件。例如，`input.parquet` 可以包含以下字段：
 
 | 列名 | 类型 | 含义与示例 |
 | --- | --- | --- |
@@ -95,7 +114,8 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
   "source_id": "my_org/my_dataset", "revision": null,
   "files": ["/absolute/path/input.parquet"],
   "text_field": "body", "id_field": "id",
-  "language": "zh", "data_types": ["web"], "upstream_level": null
+  "language": "zh", "data_types": ["web"], "upstream_level": null,
+  "processing_profile": "marin_default"
 }
 ```
 
@@ -106,7 +126,7 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
 | `execution.executor_config` | 传给所选原生执行器的选项对象，默认 `{}`，表示沿用该版本 NeMo 的默认设置；具体键由对应执行器 API 定义，不在此另造参数。实际对象进入运行记录与恢复校验。 |
 | `extensions` | 版本化组件选择对象；不填写时使用内置 `marin_whitespace@1`，不附加额外 map。具体入口和参数见[组件接线](#component-interfaces)。 |
 | `tracking_root` | 原始快照、派生产物、运行记录与恢复信息的存储根目录。必须在源码仓库外；不能为不同实验临时覆盖已有产物目录。 |
-| `sources` | 本次接入的来源列表；参考去重只覆盖这些显式输入，正式 Workflow 还需固定完整参考 Pool。只列一个新来源不会自动检查历史 Pool。 |
+| `sources` | 本次接入的候选来源列表；正式去重另以 `dedup.reference_pool_artifact_id` 固定原数据集 Pool。只列一个新来源不会自动找到历史 Pool。 |
 | `source_id` | 来源的稳定语义身份，用于来源归属及政策匹配；建议使用 `组织/数据集`。同一来源换版本时沿用来源身份，在 `revision` 区分版本。不要为获得去重豁免而改名。 |
 | `revision` | 来源实际发布版本、快照标识或其他可核实的版本字符串。未知时填 `null`；文件内容另由 SHA-256 固定。 |
 | `files` | 该来源的实际 Parquet 输入文件列表。当前不自动展开目录或下载数据；同一物理文件不能重复注册。 |
@@ -118,6 +138,9 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
 | `limits.max_records` | 当前追踪协调器的记录数边界，默认 5000 条，允许 1–100000；约束单来源归一化的正常与错误记录总数，以及合流后的主结果数量。超限时报错，不表示自动抽样或全流程累计条数预算。 |
 | `limits.max_input_bytes` | 物理输入总上限，默认 67108864 bytes，即 64 MiB；新来源计算输入文件，`--from-l1` 计算所选 L1 的 `data` 分片。它不是 Parquet 解压后的峰值内存上限。 |
 | `eval_manifest` | 正式评测材料清单的路径；尚未提供时保持 `null`。不得用示例 benchmark 代替。 |
+| `processing_profiles / processing_profile` | 前者选择版本化参数文件，后者在来源条目中选择具名策略；默认值、覆盖和 16 个 Marin 来源绑定见 [PARAMETERS.md](PARAMETERS.md)。 |
+| `eval_catalog` | 去污覆盖目录，默认随 recipe 发布的 379 项联合清单；不是实际 eval 数据。 |
+| `dedup.reference_pool_artifact_id` | 真实、固定的原数据集参考 Pool；`--until dedup/decontam` 必填，不能自动用本次新来源替代。 |
 
 相对路径按配置文件所在目录解析；为跨机器交接减少歧义，优先使用实际绝对路径。
 
@@ -164,11 +187,20 @@ python -m curator_pretrain run --config /absolute/path/main.json \
 
 命令输出中的 `pipeline_run_id` 是本次逻辑运行身份；`artifacts` 列表引用各来源的归一化 L1；`status` 应为 `stopped_after_normalize`。保存这些实际身份，后续不要靠目录修改时间猜输入版本。
 
-检查输入文件数量、记录数、正文映射、原始 ID、语言和类型是否符合预期。正文缺失或非字符串记录进入 `errors`，以 Parquet 保存并审查原因；后续非 Parquet Adapter 也必须保留解析错误，不能静默丢弃。
+检查输入文件数量、记录数、正文映射、原始 ID、语言和类型。缺失、`None` 或转换后为空白的正文进入 `rejected`；bytes 按 UTF-8 替换非法字节，其他非空值转为字符串。不可编码 Unicode 或解析问题进入 `errors`，均保存完整 Parquet。normalize 已压缩超过 128 字符的空白段、重算 XXH3 内容 ID，并按所选 profile 完成源内 exact；重复记录另存，不静默丢弃。
+
+修改 normalize 时，从同一个封存原件产生独立结果，不需再次下载或读取原始外部路径：
+
+```bash
+python -m curator_pretrain run --config /absolute/path/candidate.json \
+  --from-l0 <l0_artifact_id> --until normalize
+```
+
+`--from-l0` 可重复传入不同来源的 L0；每个来源必须在配置中声明字段映射和 profile，同一运行只接受该来源的一个 raw snapshot。该入口使用 store 内的原始字节，不以新的文件路径替换旧快照。对照不同 normalize 策略时固定 L0、所有下游规则和参考范围。
 
 正文或原始 ID 含不可编码 Unicode 时逐记录隔离；附加字段使用 Parquet 内的可逆转义保留。文件级 Parquet 损坏可能使对应 attempt 失败，应检查失败事件与原始快照，不能把缺分片的结果继续提交。
 
-#### A4. 继续原生清洗，在真实执行边界停止
+#### A4. 清洗 → 固定参考 Pool 去重 → 等待完整 eval 去污
 
 在输入、配置、代码及依赖都未改变时，可继续同一次运行：
 
@@ -179,7 +211,28 @@ python -m curator_pretrain run --config /absolute/path/main.json \
 
 `--until clean` 执行到原生清洗与合流，尚不执行正式去重；`--resume-run-id` 引用刚才的运行 ID，用于同一逻辑运行的恢复或继续。它不会忽略输入、配置、代码、依赖或执行模式变化。改配方后应开始新运行，不能拿旧 ID 继续冒充同一实验。
 
-主线依次保存正文改写、非空标记、保留/拒绝与合流结果，**这些输出仍是 L1**。成功到此输出 `status=marin_workflow_integration_pending`、`eligible_for_training=false`；正式去重、去污、评分与聚类尚待接入。`run --until exact` / `run --until verify` 不属于当前 CLI。
+主线依次保存正文改写、非空标记、保留/拒绝与合流结果，**这些输出仍是 L1**。成功到此输出 `status=stopped_after_clean`、`eligible_for_training=false`。基线空白压缩已在 normalize 执行，Cleaner 中重复应用是幂等的；自定义 Cleaner 改写正文后仍重算内容 ID。`run --until exact/verify` 不属于 CLI，正式去重边界是 `dedup`。
+
+先在配置中固定 `dedup.reference_pool_artifact_id`；改变配置后新建运行，可用已有归一化 L1 作为输入：
+
+```bash
+python -m curator_pretrain run --config /absolute/path/main.json \
+  --from-l1 <normalized_l1_artifact_id> --until dedup
+```
+
+此命令仍先执行配置选择的 Cleaner，随后对“候选＋原参考 Pool”统一去重，产生独立的新比较版本；原 Pool 不覆盖。业务 ID 重叠会报错，方法 A/B 的背景 Pool 应排除被测 L1 的旧副本，不能通过把它与自身比较来证明重复。合流记录量计入协调器硬上限。`status=dedup_completed_eval_pending` 仍是 L1，没有质量评分、聚类或训练准入。
+
+去污联合目录已接入：
+
+```bash
+python -m curator_pretrain eval-catalog
+python -m curator_pretrain eval-template --output /absolute/path/eval/manifest.json
+python -m curator_pretrain eval-check --manifest /absolute/path/eval/manifest.json
+```
+
+前两条可在 eval 未到位时使用；模板只登记 379 个待补齐目标，不下载、不封存、不自动通过。补齐完整范围、真实版本/split、提取政策、实例、Parquet 校验和、行数及范围核对报告后，才运行最后一条。所有必需目标都要覆盖，不能以 Micro210 子样本代替完整项目要求，也不能跳过历史 best-effort 项。
+
+实际材料封存后，将 `eval_manifest` 指向该清单，再以 `run --until decontam` 运行完整上游链。**当前联合目录仍为待物化，不能执行正式去污。** 只有两项实际完成后输出 `status=l2_completed_quality_and_clustering_pending`，并发布未评分、未聚类的 L2；这还不是训练入池验收。
 
 如需有界算法审计，单独运行参考入口；它不是上述正式运行的继续：
 
@@ -194,7 +247,7 @@ python -m curator_pretrain run-reference --config /absolute/path/main.json --unt
 
 **新数据接入先使用已有基线参数。** 去重特征、阈值或清洗语义的修改应作为路线 B 的方法实验，避免把“新增来源”和“更换处理方法”同时放进一个无法归因的对照。
 
-跨源检查只覆盖本次配置明确提供的输入。小规模联合样例可以检查接线；正式新增数据仍需与明确版本的完整参考 Pool 做跨源检查。当前有界协调器不能通过提高限制代替生产级分布式执行。
+跨源检查只覆盖显式候选与固定原参考 Pool；完整范围写入输入依赖。小规模样例可以检查接线，不能冒充全量检查。当前原生去重接线尚待 Linux/GPU 验证；有界协调器也不能通过提高限制冒充生产级全量执行。
 
 #### A5. 检查产物与回溯记录
 
@@ -295,7 +348,7 @@ python -m curator_pretrain run --config /absolute/path/candidate.json --from-l1 
 
 自定义方法需要新增代码时，按第二类路线登记工厂，再配置模块和组件身份；不另写遍历语料的正式执行器。主流程负责 NeMo 调度、重算内容 hash、保留 L1 标记、保留/拒绝两路、逐条决定与 lineage。每个 map 保留完整输入 ID 集；需要删除、Split/Merge 或生成新 ID 时，必须扩展对应输出和关系契约，不能直接丢行。
 
-目前接口完成到清洗与合流，尚未完成后续处理时保持 `decontamination_status=eval_pending`、`eligible_for_training=false`。这是方法产物生成接口，不是已实现的训练实验调度或自动验收器。
+清洗可独立停止；继续 dedup/decontam 时必须满足参考 Pool 和 eval 门槛。尚未完成后续处理时保持 `decontamination_status=eval_pending`、`eligible_for_training=false`。这是方法产物生成接口，不是已实现的训练实验调度或自动验收器。
 
 拆分、合并、多文档重写或生成新样本需要额外定义子记录 ID 和多父 lineage；一对一透传关系不足以描述这些操作。
 
@@ -337,8 +390,8 @@ python -m curator_pretrain validation-plan --kind cleaning
 | --- | --- | --- |
 | Adapter / Reader | ① 外部格式的可逆 Parquet 归档与统一记录，保留定位 | `source_adapter.py`、NeMo `BaseFileReader` 扩展；非 Parquet 归档入口待接 |
 | Cleaner / map 扩展 | ② 一对一改写或增加字段；最终保留/拒绝由主流程记录 | `extensions.py` 的 `cleaner` / `after_clean`，已接入 `pipeline.py` |
-| Dedup | ② 检测属性、候选与代表核验；最终政策另行执行 | `dedup.py`、固定归属的 `_vendor/marin_cluster.py` |
-| Decontamination | ② 消费正式 Eval Manifest，输出命中证据和污染标记 | `contracts.py` 的 eval 契约；执行器待迁入 |
+| Dedup | ② 检测属性、候选与代表核验；最终政策另行执行 | `marin_nemo.py` 复用原生 Workflow/Stage，`dedup.py`＋固定 containment 内核；Linux/GPU 待验收 |
+| Decontamination | ② 消费完整实际 Eval Manifest，输出命中证据和污染标记 | `decontamination.py`＋`eval_catalog.py`，经原生 Modify/Score/Filter 接入；实际材料待到位 |
 | Quality Scorer / Bucketer | ③ 评分、固定参考阈值和分桶，分别留存 | `quality.py`；模型适配待接 |
 | Domain / Tokenizer / Mix | ③ 构建并冻结 20 域；④ Qwen 库存与 CLIMB 搜索 | `mix.py`；域训练和训练评测适配待接 |
 | Artifact / Writer | 所有阶段的完整结果、提交与溯源 | `artifacts.py`、`tracking.py`、`fragments.py`、`curator_stages.py` |
@@ -425,6 +478,8 @@ register_component(ComponentSpec(
 
 `components --config ...` 展示已注册能力、参数定义、默认值、必需参数及当前有效选择，不实例化工厂。`plan` 区分已接线与预留 slot；`run` 的 `pending_extensions` 列出尚未执行的选择。组件模块本身依赖的 NeMo 环境也必须提前准备。`run-reference` 不执行贡献扩展，避免把自定义配置静默忽略或当作原生验证。
 
+内置 Marin dedup/decontam 已有固定 Workflow 接线，但对应的任意替换 slot 仍未开放执行；到达该阶段且配置了尚不能执行的替换组件时，主线会报错，不悄悄运行内置策略。当前来源差异和超参数通过版本化 profile 进入内置 Workflow；要贡献新的全局 Workflow，仍须接通显式 Stage/Workflow 接口及完整验证。
+
 Python 调用同样经过 `MainPipeline(config, input_artifacts=[l1_id]).run(until="clean")`：`config` 是 `load_config` 校验后的配置，`l1_id` 是同一 tracking root 下已封存的归一化 L1 产物 ID，`input_artifacts` 按给定顺序固定输入；省略该参数则接入 `sources`。构造时的可选 `resume_run_id` 对应 CLI 的 `--resume-run-id`，不能用于跨配置或跨输入恢复。
 
 下面是新增 Stage 时仍须遵守的 NeMo 接口；优先复用已有 Stage，不需要再造调度或推理循环。
@@ -476,12 +531,16 @@ Linux 环境中，使用简短调用 `pipeline.add_stage(component)` 将实例�
 | `quality_scoring_status`、`clustering_status` | 质量评分与聚类的执行状态；L2 两项必须都是 `not_run`，L3/L4 两项必须都是 `completed`。 |
 | `quality_policy_artifact_id` | 冻结质量模型、输入视图及 percentile 策略的产物 ID；L3/L4 必填。 |
 | `domain_mapping_artifact_id` | 冻结细簇到 20 域映射的产物 ID；L3/L4 必填。 |
+| `representation` | L3 的 `text` 或 `tokenized` 两种表示；省略时按正文解释。分词保持层级，不能把 L2 直接标成 tokenized。 |
+| `text_parent_artifact_id` | Tokenized 表唯一的未分词正文父产物 ID，必须作为实际输入依赖；同一 L3 文档、内容 hash、质量和域保持一致。 |
+| `tokenizer_id / tokenizer_revision / tokenizer_assets_sha256` | Qwen 训练 tokenizer 身份、固定资产版本和校验清单指纹；tokenized 必填，详细定义见参数文件。 |
+| `add_special_tokens / append_eod / eod_token_id` | 分词时实际采用的特殊 token 与文档结束策略；tokenized manifest 固定这些值，开启 EOD 时逐条核对末 token。 |
 | `specialized_validation_status` | 专项高质量验收状态；L4 须为 `passed`。 |
 | `specialized_validation_artifact_id` | 该专项验收报告的版本化产物 ID；L4 必填，同时 metadata 与每条正文均须有合格的专项 `data_types`。 |
 
 这些状态不是数据贡献者自行提高标签的快捷方式。未来对应 Workflow 应在真实计算、校验和证据固定后填写；目前尚未接通的执行器继续等待，不通过手工 metadata 宣称完成。
 
-分布式出口使用 `TrackedParquetShardWriter` 委托原生 `ParquetWriter` 写分片及 receipt，由协调器 `adopt_fragments` 后统一提交。`attempt_root` 是当前 attempt 目录，且目录名等于 `attempt_id`；`application_id` 与 `attempt_id` 固定所属逻辑操作和尝试；`input_artifact_id` 指定声明的父产物，合流时可为空并从分区元数据读取；`channel` 指定上述通道，默认 `data`。Writer 的 `name` 是 NeMo Stage 名称，不替代产物身份。
+分布式出口使用 `TrackedParquetShardWriter` 委托原生 `ParquetWriter` 写分片及 receipt，由协调器 `adopt_fragments` 后统一提交。`attempt_root` 是当前 attempt 目录，且目录名等于 `attempt_id`；`application_id` 与 `attempt_id` 固定所属逻辑操作和尝试；`input_artifact_id` 指定声明的父产物，合流时可为空并从分区元数据读取；`channel` 指定上述通道，默认 `data`；`representation` 默认 `text`，未来 tokenized 出口声明 `tokenized` 以校验 `input_ids`。Writer 的 `name` 是 NeMo Stage 名称，不替代产物身份。
 
 `expected_task_ids` 定义执行前计划的完整逻辑分区集合；`receipt_paths` 是实际完成分片的收据路径。两者分别作为 `adopt_fragments` 的计划与实际输入，不能用返回结果反推计划。收据的 `task_id` 表示预先计划的逻辑分区，`framework_task_id` 单独记录 NeMo 分配的运行时任务身份；两者不能混用。
 
@@ -533,59 +592,34 @@ NeMo 原生 `DocumentBatch`、文本 Reader/Writer 和去重算法没有项目�
 | [tracking.py](curator_pretrain/tracking.py)、[source_adapter.py](curator_pretrain/source_adapter.py) | 原始快照标 L0；normalize 写 L1 和语义版本；单纯清洗仍保持 L1。 |
 | [pipeline.py](curator_pretrain/pipeline.py)、[reference_pipeline.py](curator_pretrain/reference_pipeline.py) | 正式/参考入口的停止点与实际产物等级，避免参考去重或清洗提前升级。 |
 | [artifacts.py](curator_pretrain/artifacts.py) | 提交时校验正文等级与记录一致、状态门槛、L2 无评分聚类列、L3 同时有分数与域、独立属性产物。 |
-| [inputs.py](curator_pretrain/inputs.py) | 固定输入必须是当前语义版本的归一化 L1，拒绝旧层级语义或原始 L0。 |
-| [validation.py](curator_pretrain/validation.py)、[cli.py](curator_pretrain/cli.py) | 计划中报告层级边界；CLI 增加原始 L0 停止点 `--until ingest`。 |
+| [inputs.py](curator_pretrain/inputs.py) | `--from-l1` 校验当前语义的 L1；原始 L0 只能走 `--from-l0` normalize。参考 Pool 可为未评分 L1/L2。 |
+| [validation.py](curator_pretrain/validation.py)、[cli.py](curator_pretrain/cli.py) | 计划中报告层级边界；CLI 区分 ingest/normalize/clean/dedup/decontam，并报告 eval 目录与真实材料状态。 |
 
-### 清洗与 Marin 去重
+### Normalize、清洗、Marin 去重与去污
 
-Marin 参考提交为 `e19b29901a8da95c5898d38973448ecf61509fa2`。`dedup.reference_commit` 定义采用的算法与政策参考版本；当前适配器固定此值。修改参考版本需要新的兼容验证。
+语义参数统一维护在 [marin-profiles.json](configs/marin-profiles.json)，每一项的定义、单位、默认值、调整影响及出处见 [PARAMETERS.md](PARAMETERS.md)。运行配置不再重复抄录一套去重默认值。内置来源绑定也在该文件，算法代码不含来源名单或路径判断。
 
-**用途与调用：** 基础空白清洗通过 `extensions.cleaner` 选择，执行 `run --until clean`；精确与候选核验分别使用独立的 `run-reference --until exact/verify` 做有界审计。正式去重 Workflow 尚未接入。当前输入是带追踪列的 L1，输出仍保持 L1，清洗保留完整改写、标记与排除结果；参考去重另留属性、代表关系和预览产物，不能直接入池。未知参数、无效 cap、缺核验后端或参考不一致均须报错。
-
-| 参数 | 定义、单位或范围 | 默认及选择依据 |
+| 操作 | 优先复用的 NeMo 能力 | 为 Marin 补齐的差异 |
 | --- | --- | --- |
-| `dedup.max_whitespace_run_chars` | 单个连续空白段最多保留的 Unicode 字符数，正整数 | 128。改变它属于清洗方法变更，重点审查代码缩进、公式和格式。 |
-| `dedup.minhash.ngram_size` | MinHash 匹配视图中的连续字符 shingle 长度，正整数；不是 word 或 Qwen BPE 单位 | 5。改变时重新生成特征，并审查候选召回与成本。 |
-| `dedup.minhash.num_perms` | 每个文档 MinHash 签名的哈希分量数量，正整数 | 286。影响近似、计算和存储；需能被 `num_bands` 整除。 |
-| `dedup.minhash.num_bands` | 将一个签名切分用于 LSH 的 band 数，正整数 | 26；每 band 11 个分量。应与签名长度联合验证。 |
-| `dedup.minhash.seed` | 原生特征随机化种子，范围为 `[0, 2^64)` 的整数 | 42。固定参考实验；换 seed 生成新特征版本。 |
-| `dedup.minhash.text_cap_chars` | 清理匹配视图前，正文参与签名的前缀字符上限，正整数 | 500000 Unicode 字符；它不是正文输出截断，长尾覆盖需审查。 |
-| `dedup.verification.rule_version` | 候选核验规则的版本身份 | 当前为 `containment_ngram3_v2`。新规则不能沿用旧身份。 |
-| `dedup.verification.ngram_size` | 核验时 casefold 后按空白切词得到的连续 word n-gram 长度，正整数 | 3。与字符 MinHash 的 5-gram 分开定义。 |
-| `dedup.verification.minimum_containment` | 成员特征被代表包含的最低比例，取值 `[0,1]` | 0.75；改变后审查误删和漏检，不能解释为 Jaccard 阈值。 |
-| `dedup.verification.exact_scan_maximum` | 使用小簇精确扫描的候选簇最大文档数，整数且至少为 2 | 256；超过后进入受限索引路径，因此也会影响覆盖率。 |
-| `dedup.verification.probe_ngrams` | 大簇索引中每个成员最多探查的稀有 word n-gram 数，正整数 | 32；增加可能提高候选覆盖并增加成本。 |
-| `dedup.verification.maximum_posting_length` | 优先使用的单个 n-gram 倒排 posting 长度上限，单位为文档数 | 512；当全部 posting 都超过限制时，参考规则仍使用它们。 |
-| `dedup.verification.maximum_candidates` | 索引路径为一个成员保留的代表候选数量上限，正整数 | 32；参考规则先截候选，再排除已移除代表，不能随意交换顺序。 |
-| `maximum_document_chars` | `verify_candidates` 函数参数：参与核验的正文前缀字符上限 | 默认 8388608 字符；当前不是 `main.json` 字段。改变须记录实际生效值。 |
+| Normalize | BaseFileReader、ParquetReaderStage、Modify、Score、Exact Workflow、Filter、Writer | 原始定位/统一标签、文本转换、128 字符空白压缩、XXH3 内容 ID、完整 errors/rejected/lineage；源内 exact 跨声明的所有分片 |
+| 跨源 exact | 原生 ExactDuplicateIdentification / ExactDeduplicationWorkflow 的读写、shuffle 与分组 | 新增通用 `precomputed_hash_field` 与 `order_fields`，复用项目的 XXH3 和固定代表优先级；旧调用仍默认 MD5 |
+| Fuzzy 候选 | 原生 MinHashStage 的 IO/lifecycle、LSHActor/Stage 的 shuffle、BucketsToEdgesStage、ConnectedComponentsStage | 签名和 band 哈希使用 pinned dupekit；NeMo 原生同名参数不保证产生相同签名，不能只改 5/286/26 就宣称相同 |
+| 候选核验与保留 | Reader、属性 join、Filter、追踪 Writer | 固定 word 3-gram containment 内核和声明式保留 profile；检测、决定和完整排除分开留存 |
+| Benchmark 去污 | Reader、Modify、Score、Filter、Writer、Pipeline | pinned 特征与例外内核、源内/跨源 DF、完整 union manifest 门槛、Bloom 和致因 hash→eval 索引 |
 
-为解释 LSH，记签名分量数为 k，band 数为 b，每 band 分量数为 r，则 r=k/b。若字符 shingle 集合的 Jaccard 相似度为 s，在理想独立 MinHash 假设下，至少一个 band 碰撞的概率近似为 `1-(1-s^r)^b`。这里 s 只用于解释候选概率，不是最终删除阈值。
+`precomputed_hash_field` 是已有内容哈希列名，默认 `None` 时保持 NeMo 原有 MD5；提供时必须关闭 `normalize_text`。`order_fields` 是组内代表优先级的升序列名列表，默认不指定以兼容旧 API；项目传入唯一的规范顺序 rank，保证代表可复现。参数相同不替代 native 运行验证。
 
-对核验的成员 m 和代表 r，分别记其 distinct word n-gram 集合为 U_m、U_r；成员包含率定义为 `|U_m ∩ U_r| / |U_m|`，Jaccard 定义为 `|U_m ∩ U_r| / |U_m ∪ U_r|`。最终包含判断采用前者。代表按参考顺序处理，已经被移除的成员不再充当代表。
+记签名分量数为 k、band 数为 b、每 band 分量数为 r，则 r=k/b。字符 shingle 集合的 Jaccard 相似度为 s 时，理想独立 MinHash 下至少一个 band 碰撞的概率近似 `1-(1-s^r)^b`。这里 s 解释候选概率，不是删除阈值。
 
-精确去重使用清洗正文的 XXH3-128，代表按来源名、文件顺序、row group 和行号的固定次序选择。`FUZZY_EXEMPT_SOURCES` 是固定参考的来源政策集合，不是可由数据贡献者任意添加的调参项；精确重复与污染不受该模糊豁免保护。
+成员与代表的 distinct word n-gram 集合记为 U_m、U_r，定向包含率为 `|U_m ∩ U_r| / |U_m|`，Jaccard 为 `|U_m ∩ U_r| / |U_m ∪ U_r|`；核验采用前者的 0.75 阈值。小簇扫描、大簇稀有探针及候选截断顺序均保留 pinned 内核规则。当前遇生产大簇拆分/分批边界直接报错，不静默以另一规则处理。
 
-### Benchmark 去污染
+### Benchmark 去污材料与判定
 
-去污染需要实际 sealed Eval Manifest；当前执行器待迁入。`status="sealed"` 定义评测材料已固定；`eval_suite_id` 是评测集合身份；`revision` 是集合版本；`files` 是材料列表；每个条目的 `path` 是相对清单目录的文件地址，`sha256` 固定实际字节，条目 `revision` 固定材料版本，`extraction_policy_version` 固定题目字段与文本提取策略。
+[联合目录](configs/decontamination-union-catalog.json) 是待物化的覆盖合同，不是 eval 数据。完整清单合并 34 项具名要求、7 类留出集及 Marin 参考，共 379 个必需目标。模板/封存字段的全部定义、路径约束、实际行数与 scope 校验见 [PARAMETERS.md](PARAMETERS.md)。`eval-catalog`、`eval-template` 可先执行；`eval-check` 和 `run --until decontam` 必须等实际材料，不能以目录代替。
 
-**用途与调用：** 当前只能用 `validation-plan --kind decontamination` 查看门槛，没有正式数据处理命令。未来输入是去重后正文和封存评测清单，输出完整去污结果、命中属性、原文证据、排除与错误表。缺正式 eval 或校验和不符时保持等待/失败，不能生成“已去污”状态。
+去污以 13 个 whitespace words、双换行段、0.5 overlap、普通分支至少 2 个不同特征为基线。短整条记录、单特征及整条 fallback 由完整 pinned 内核处理。污染标记来自致因命中集合，不能仅用 max overlap。公共特征使用文档频率 DF，在一篇文档内计一次，并同时从 overlap 分子、分母中排除。生产参考 Bloom 容量是 50000000 个特征、单特征 FPR 为 1e-9，不能误用辅助函数的 1000000 默认值。
 
-以下参数是固定 Marin 源码的参考定义，尚不是当前 `main.json` 可直接运行的去污配置。
-
-| 参考参数 | 定义与参考值 |
-| --- | --- |
-| `ngram_length` | 每个匹配特征包含的连续空白分词数量，参考值 13；与字符 MinHash 和 Qwen token 分开。 |
-| `stride` | 相邻 n-gram 起点之间额外跳过的位置数；实际步长为 `stride+1`，参考默认 0 表示逐位置连续提取。 |
-| `paragraph_delimiter` | 将正文分成匹配块的分隔字符串，参考默认 `"\n\n"`；单个换行仍可留在块内。 |
-| `overlap_threshold` | 一个匹配块的有效特征出现次数中，命中 eval Bloom 的次数比例下限，参考值 0.5。重复出现的同一特征在这个比例中按出现次数计算。 |
-| `min_matched_features` | 普通匹配块至少命中的不同有效特征哈希数量；项目参考普通分支为 2，不是命中出现次数。 |
-| `estimated_doc_count` | 上游 Bloom 容量估计参数；虽然名称含 doc，需按预计 eval 特征规模估计，不是简单按题目条数。上游函数默认 1000000，项目实际值需等 eval 到位后确定。 |
-| `false_positive_rate` | Bloom 对未收录单个特征的目标误报概率；上游函数默认 `1e-9`。它不是整条文档最终污染判定的误报率。 |
-
-更准确地，记一个匹配块过滤后剩余的有效特征出现总次数为 N，其中 Bloom 命中次数为 H；N 大于 0 时 overlap 为 H/N，N 为 0 时为 0。公共特征同时从 H 和 N 排除。再记命中哈希集合大小为 D，普通分支同时检查 overlap 达标及 D 达到最少不同证据数。上述 N、H 按出现次数计算，D 按不同哈希计算。[固定 Marin 去污源码](https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/lib/marin/src/marin/datakit/decon.py)
-
-短记录、单特征文档、过滤后仅剩单个 n-gram 等存在例外，还有本地及跨来源公共特征 DF 处理；普通分支不能独立替代完整判定。DF 表示某个特征出现于多少文档的 document frequency。迁入时须保留参考提取过滤、例外、DF 范围、版本及原文证据；Bloom 命中也不替代实际共享片段审计。
+输出保留全部命中正文、逐条决定、公共特征证据和 hash→target/eval ID 的 Parquet 索引；不是只保留每 shard 8 条样例。每条必需 eval 还必须产生可匹配特征并能自匹配，否则停止并要求修正提取策略。Bloom 缓存也用 Parquet binary 列保存。Literal 共享片段、误报/漏报与真实注入审计仍属验收内容，Bloom 结果不代替这些检查。
 
 ### 质量评分与 percentile
 
@@ -638,7 +672,7 @@ Marin 参考提交为 `e19b29901a8da95c5898d38973448ecf61509fa2`。`dedup.refere
 
 球面 K-means 在 L2 范数归一化向量上形成细簇，余弦距离定义为 `1-(u·v)/(||u||·||v||)`，其中 u、v 为非零 embedding，`·` 表示点积，`|| ||` 表示欧氏范数。average-linkage 使用两组之间成对距离的平均值来决定合并，不等同于 Ward 准则。实际训练子集、迭代次数、初始化和 embedding 窗口需由迁入的执行器显式定义，当前不声称已有项目级最佳值。
 
-`DomainInventory` 的 `domain_ids` 定义固定顺序的 20 个不同域身份；`qwen_tokens` 定义与其逐项对应、均为正整数的实际可用 token 库存；`pool_artifact_id` 固定输入 Pool；`domain_mapping_artifact_id` 固定域映射；`tokenizer_id` 和 `tokenizer_revision` 固定计数所用 Qwen 资产。
+`DomainInventory` 的 `domain_ids` 定义固定顺序的 20 个不同域身份；`qwen_tokens` 定义与其逐项对应、均为正整数的实际可用 token 库存；`pool_artifact_id` 在正式采样边界固定 **L3 tokenized Pool**，其 manifest 再指回独立的 L3 正文版；`domain_mapping_artifact_id` 固定域映射；`tokenizer_id` 和 `tokenizer_revision` 固定计数所用 Qwen 资产。当前数学内核不代替对这些实际产物的执行期验证。
 
 `initial_mixtures` 生成初始候选，其函数参数如下。下面的 `count`、`temperature`、`strengths` 是当前库函数参数，尚不是 `main.json` 支持的额外字段。
 

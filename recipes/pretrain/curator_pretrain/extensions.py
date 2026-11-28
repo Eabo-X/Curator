@@ -123,6 +123,8 @@ def resolve_component(slot: str, selection: dict[str, Any]) -> BoundComponent:
 
 
 def resolve_extensions(config: dict[str, Any], recipe_dir: Path) -> dict[str, list[BoundComponent]]:
+    from .profiles import common_policy
+
     settings = config.get("extensions", {})
     for module in settings.get("modules", []):
         try:
@@ -141,7 +143,7 @@ def resolve_extensions(config: dict[str, Any], recipe_dir: Path) -> dict[str, li
     cleaner = deepcopy(settings.get("cleaner") or {"name": "marin_whitespace", "version": "1", "parameters": {}})
     if (cleaner["name"], cleaner["version"]) == ("marin_whitespace", "1"):
         cleaner.setdefault("parameters", {}).setdefault(
-            "max_whitespace_run_chars", config.get("dedup", {}).get("max_whitespace_run_chars", 128)
+            "max_whitespace_run_chars", common_policy(config)["normalize"]["max_whitespace_run_chars"]
         )
     selected = {"cleaner": [resolve_component("cleaner", cleaner)]}
     for slot in SLOTS - {"cleaner"}:

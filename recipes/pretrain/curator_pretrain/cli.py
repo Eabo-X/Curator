@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .artifacts import ArtifactStore
 from .config import RECIPE_DIR, load_config
+from .eval_catalog import DEFAULT_CATALOG, catalog_status, check_eval_manifest, manifest_template
 from .extensions import component_catalog
 from .pipeline import MainPipeline
 from .queries import compare_artifacts, trace_record
@@ -22,14 +23,21 @@ def _parser() -> argparse.ArgumentParser:
     plan = commands.add_parser("plan", help="Describe implementation and evaluation gates without running models")
     plan.add_argument("--config", type=Path, required=True)
     plan.add_argument(
+        "--from-l0",
+        action="append",
+        default=[],
+        help="Reuse a sealed raw L0 with matching source field/profile configuration",
+    )
+    plan.add_argument(
         "--from-l1",
         action="append",
         default=[],
         help="Plan from a sealed normalized L1 artifact ID; repeat for multiple inputs",
     )
-    run = commands.add_parser("run", help="Execute the NeMo-native ingest/clean composition on Linux")
+    run = commands.add_parser("run", help="Execute the NeMo-native L0/L1/dedup/decontam composition on Linux")
     run.add_argument("--config", type=Path, required=True)
-    run.add_argument("--until", choices=["ingest", "normalize", "clean"], default="clean")
+    run.add_argument("--until", choices=["ingest", "normalize", "clean", "dedup", "decontam"], default="clean")
+    run.add_argument("--from-l0", action="append", default=[], help="Normalize an existing raw L0 in a new run")
     run.add_argument("--resume-run-id")
     run.add_argument(
         "--from-l1", action="append", default=[], help="Start cleaning from a sealed normalized L1 artifact ID"
@@ -58,39 +66,84 @@ def _parser() -> argparse.ArgumentParser:
     validation = commands.add_parser("validation-plan", help="Print the required checks; never marks them passed")
     validation.add_argument("--kind", choices=sorted(CHECKS), required=True)
     validation.add_argument("--eval-manifest")
+    catalog = commands.add_parser(
+        "eval-catalog", help="Show the required union inventory without loading evaluation samples"
+    )
+    catalog.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
+    template = commands.add_parser(
+        "eval-template", help="Write an unsealed manifest template; does not fetch or seal data"
+    )
+    template.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
+    template.add_argument("--output", type=Path, required=True)
+    check = commands.add_parser("eval-check", help="Check full union scope, actual Parquet bytes and counts")
+    check.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
+    check.add_argument("--manifest", required=True)
     return parser
+
+
+def _write_eval_template(args: argparse.Namespace) -> dict:
+    from .config import REPOSITORY
+
+    output = args.output.resolve()
+    if output.is_relative_to(REPOSITORY):
+        msg = "Evaluation manifests and actual data belong outside the source repository"
+        raise ValueError(msg)
+    with output.open("x", encoding="utf-8") as stream:
+        json.dump(manifest_template(args.catalog), stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    return {"path": str(output), "status": "draft_unmaterialized", "promotion_allowed": False}
+
+
+def _eval_check(args: argparse.Namespace) -> dict:
+    checked = check_eval_manifest(args.manifest, args.catalog)
+    return {
+        "status": "sealed_materials_checked",
+        "catalog_target_count": checked["catalog_target_count"],
+        "manifest_sha256": checked["manifest_sha256"],
+        "promotion_allowed": False,
+    }
+
+
+def _pipeline_command(args: argparse.Namespace) -> dict:
+    fixed_l1 = args.from_l1 if args.command in {"plan", "run"} else []
+    fixed_l0 = args.from_l0 if args.command in {"plan", "run"} else []
+    if fixed_l0 and fixed_l1:
+        msg = "Select --from-l0 or --from-l1, not both"
+        raise ValueError(msg)
+    config = load_config(
+        args.config, check_files=args.command != "plan" and not (fixed_l1 or fixed_l0), require_sources=not fixed_l1
+    )
+    if args.command == "plan":
+        return main_pipeline_plan(config, input_artifacts=fixed_l1, raw_artifacts=fixed_l0)
+    if args.command == "run-reference":
+        from .reference_pipeline import ReferencePipeline
+
+        return ReferencePipeline(config, resume_run_id=args.resume_run_id).run(args.until)
+    return MainPipeline(
+        config, resume_run_id=args.resume_run_id, input_artifacts=fixed_l1, raw_artifacts=fixed_l0
+    ).run(args.until)
+
+
+def _command(args: argparse.Namespace) -> dict:
+    readers = {
+        "eval-catalog": lambda: catalog_status(args.catalog),
+        "eval-template": lambda: _write_eval_template(args),
+        "eval-check": lambda: _eval_check(args),
+        "trace": lambda: trace_record(ArtifactStore(args.root), args.artifact_id, args.record_id),
+        "compare": lambda: compare_artifacts(ArtifactStore(args.root), args.left, args.right),
+        "inspect": lambda: ArtifactStore(args.root).verify(ArtifactStore(args.root).resolve(args.artifact_id)),
+        "validation-plan": lambda: validation_plan(args.kind, args.eval_manifest),
+        "components": lambda: component_catalog(
+            load_config(args.config, check_files=False, require_sources=False), RECIPE_DIR
+        ),
+    }
+    return readers[args.command]() if args.command in readers else _pipeline_command(args)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        if args.command == "trace":
-            result = trace_record(ArtifactStore(args.root), args.artifact_id, args.record_id)
-        elif args.command == "compare":
-            result = compare_artifacts(ArtifactStore(args.root), args.left, args.right)
-        elif args.command == "inspect":
-            store = ArtifactStore(args.root)
-            result = store.verify(store.resolve(args.artifact_id))
-        elif args.command == "validation-plan":
-            result = validation_plan(args.kind, args.eval_manifest)
-        elif args.command == "components":
-            result = component_catalog(load_config(args.config, check_files=False, require_sources=False), RECIPE_DIR)
-        else:
-            fixed_l1 = args.from_l1 if args.command in {"plan", "run"} else []
-            config = load_config(
-                args.config, check_files=args.command != "plan" and not fixed_l1, require_sources=not fixed_l1
-            )
-            if args.command == "plan":
-                result = main_pipeline_plan(config, input_artifacts=fixed_l1)
-            elif args.command == "run-reference":
-                from .reference_pipeline import ReferencePipeline
-
-                result = ReferencePipeline(config, resume_run_id=args.resume_run_id).run(args.until)
-            else:
-                result = MainPipeline(config, resume_run_id=args.resume_run_id, input_artifacts=fixed_l1).run(
-                    args.until
-                )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(_command(args), ensure_ascii=False, indent=2))
     except (ValueError, FileNotFoundError, KeyError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

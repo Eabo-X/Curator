@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Marin decontamination semantics; NeMo supplies the distributed map/IO path."""
+
+from __future__ import annotations
+
+import shutil
+from collections import Counter, defaultdict
+from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from ._vendor.marin_decon import NGramConfig, _bloom_hash, _document_overlap_and_matches, _extract_features
+from .contracts import ContractError, file_sha256
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Container, Iterator
+
+    from nemo_curator.backends.base import BaseExecutor
+
+
+def ngram_config(policy: dict[str, Any]) -> NGramConfig:
+    return NGramConfig(
+        **{
+            key: policy[key]
+            for key in (
+                "ngram_length",
+                "stride",
+                "overlap_threshold",
+                "min_matched_features",
+                "paragraph_delimiter",
+            )
+        }
+    )
+
+
+def _freeze_coverage_reports(manifest: dict[str, Any], folder: Path) -> None:
+    folder.mkdir()
+    for target in manifest["targets"]:
+        entry = target["coverage_report"]
+        source = Path(manifest["manifest_directory"]) / entry["path"]
+        destination = folder / f"{entry['sha256']}.json"
+        if not destination.exists():
+            with source.open("rb") as reader, destination.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+        if file_sha256(destination) != entry["sha256"]:
+            msg = "Coverage evidence changed while being frozen"
+            raise ContractError(msg)
+
+
+def eval_feature_rows(
+    rows: list[dict[str, Any]], entry: dict[str, Any], policy: dict[str, Any]
+) -> Iterator[dict[str, Any]]:
+    ngram = ngram_config(policy)
+    for row in rows:
+        hashes = sorted({_bloom_hash(feature) for feature in _extract_features(row[entry["text_field"]], ngram)})
+        if not hashes or not _document_overlap_and_matches(row[entry["text_field"]], set(hashes), ngram)[1]:
+            msg = "Every required eval record must emit usable features and self-match; fix its extraction policy instead of silently omitting it"
+            raise ContractError(msg)
+        for value in hashes:
+            yield {"hash": value, "target_id": entry["target_id"], "eval_id": row[entry["record_id_field"]]}
+
+
+def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, Any], executor: BaseExecutor) -> Path:  # noqa: C901
+    import dupekit
+    from nemo_curator.pipeline import Pipeline
+    from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+    from nemo_curator.stages.text.io.writer.parquet import ParquetWriter
+    from nemo_curator.tasks import DocumentBatch, FileGroupTask
+
+    from .curator_stages import EvalFeatureStage
+
+    folder.mkdir(parents=True, exist_ok=False)
+    sealed = folder / "sealed-inputs"
+    sealed.mkdir()
+    _freeze_coverage_reports(manifest, folder / "sealed-coverage")
+    bloom = dupekit.Bloom(policy["estimated_feature_count"], policy["false_positive_rate"])
+    features = 0
+    for index, entry in enumerate(manifest["files"]):
+        path = Path(manifest["manifest_directory"]) / entry["path"]
+        if file_sha256(path) != entry["sha256"]:
+            msg = "Evaluation input changed after preflight"
+            raise ContractError(msg)
+        frozen = sealed / f"{entry['sha256']}.parquet"
+        if not frozen.exists():
+            with path.open("rb") as reader, frozen.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+        if file_sha256(frozen) != entry["sha256"]:
+            msg = "Evaluation input changed while being frozen"
+            raise ContractError(msg)
+        outputs = Pipeline(
+            name=f"marin_eval_index_{index}",
+            stages=[
+                ParquetReaderStage(fields=[entry["text_field"], entry["record_id_field"]]),
+                EvalFeatureStage(entry=entry, policy=policy),
+                ParquetWriter(path=str(folder / f"index-{index:06d}"), mode="error"),
+            ],
+        ).run(executor=executor, initial_tasks=[FileGroupTask(data=[str(frozen)], dataset_name="sealed_eval")])
+        if len(outputs or []) != 1:
+            msg = "Every sealed evaluation input must have an index receipt"
+            raise ContractError(msg)
+        for task in outputs:
+            for filename in task.data:
+                for batch in pq.ParquetFile(filename).iter_batches(columns=["hash"]):
+                    for value in batch["hash"].to_pylist():
+                        bloom.add(value)
+                        features += 1
+        if file_sha256(path) != entry["sha256"]:
+            msg = "Evaluation input changed while its index was being built"
+            raise ContractError(msg)
+    if not features:
+        msg = "The complete eval union emitted no matchable features"
+        raise ContractError(msg)
+    cache = folder / "bloom-cache.parquet"
+    ParquetWriter(path=str(folder), mode="ignore").write_data(
+        DocumentBatch(dataset_name="rebuildable_bloom_cache", data=pa.table({"payload": [bloom.save_bytes()]})),
+        str(cache),
+    )
+    return cache
+
+
+@lru_cache(maxsize=2)
+def load_bloom(path: str, sha256: str) -> Container[int]:
+    import dupekit
+
+    payload = Path(path)
+    if file_sha256(payload) != sha256:
+        msg = "Bloom cache bytes differ from the frozen index"
+        raise ContractError(msg)
+    return dupekit.Bloom.load_bytes(pq.ParquetFile(payload).read(columns=["payload"])["payload"][0].as_py())
+
+
+def common_feature_drop_sets(
+    rows: list[dict[str, Any]],
+    membership: Container[int],
+    policy: dict[str, Any],
+) -> tuple[dict[str, frozenset[int]], list[dict[str, Any]]]:
+    """Use per-document DF and the pinned source/global thresholds, not TF."""
+    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_source[row["trace_source_id"]].append(row)
+    ngram, settings = ngram_config(policy), policy["common_features"]
+    local_drops, global_counts, global_sources, evidence = {}, Counter(), Counter(), []
+    for source, values in sorted(by_source.items()):
+        source_rows = sorted(values, key=lambda row: (row["trace_content_hash"], row["trace_record_id"]))
+        local_counts, source_global_counts = Counter(), Counter()
+        local_documents = global_documents = 0
+        for index, row in enumerate(source_rows[: settings["global_sample_docs"]]):
+            text = row["text"]
+            if not text:
+                continue
+            hashes = {_bloom_hash(feature) for feature in _extract_features(text, ngram)}
+            hashes = {value for value in hashes if value in membership}
+            source_global_counts.update(hashes)
+            global_documents += 1
+            local = index < settings["source_sample_docs"]
+            if local:
+                local_documents += 1
+                local_counts.update(hashes)
+            evidence.append(
+                {
+                    "trace_record_id": row["trace_record_id"],
+                    "source_id": source,
+                    "sample_kind": "local_and_global" if local else "global",
+                    "sample_order": index,
+                }
+            )
+        threshold = max(settings["source_common_min_abs"], int(settings["source_common_fraction"] * local_documents))
+        local_drops[source] = frozenset(value for value, count in local_counts.items() if count >= threshold)
+        global_counts.update(source_global_counts)
+        global_sources.update(source_global_counts.keys())
+        for value in sorted(source_global_counts):
+            evidence.append(
+                {
+                    "source_id": source,
+                    "feature_hash_uint64": str(value),
+                    "local_df": local_counts[value],
+                    "global_df_contribution": source_global_counts[value],
+                    "local_documents": local_documents,
+                    "global_documents": global_documents,
+                    "local_threshold": threshold,
+                    "local_drop": value in local_drops[source],
+                }
+            )
+    global_drop = frozenset(
+        value
+        for value, count in global_counts.items()
+        if count >= settings["global_common_min_abs"]
+        and global_sources[value] >= settings["global_common_min_sources"]
+    )
+    for value in sorted(global_drop):
+        evidence.append(
+            {
+                "source_id": "_global",
+                "feature_hash_uint64": str(value),
+                "global_df": global_counts[value],
+                "source_df": global_sources[value],
+                "global_drop": True,
+            }
+        )
+    return {source: values | global_drop for source, values in local_drops.items()}, evidence
+
+
+def marker(
+    bloom_path: Path,
+    policy: dict[str, Any],
+    drops: dict[str, frozenset[int]],
+) -> Callable[..., dict[str, Any]]:
+    checksum, config = file_sha256(bloom_path), ngram_config(policy)
+
+    def mark(text: str, trace_source_id: str) -> dict[str, Any]:
+        if trace_source_id not in drops:
+            msg = "Every source needs a frozen common-feature drop set"
+            raise ContractError(msg)
+        score, matches = _document_overlap_and_matches(
+            text,
+            load_bloom(str(bloom_path), checksum),
+            config,
+            drops[trace_source_id],
+        )
+        return {
+            "contaminated": bool(matches),
+            "max_overlap": score,
+            "matched_hashes_uint64": [str(value) for value in matches],
+        }
+
+    return mark
+
+
+def keep_uncontaminated(value: dict[str, Any]) -> bool:
+    return not value["contaminated"]
+
+
+def contamination_reason(value: dict[str, Any]) -> str:
+    return "eval_feature_overlap" if value["contaminated"] else "no_eval_match"

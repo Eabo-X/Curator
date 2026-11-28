@@ -17,7 +17,28 @@ if TYPE_CHECKING:
     from .artifacts import ArtifactStore
 
 
-def _partition_ids(path: Path) -> set[str]:
+def resolve_l0_inputs(store: ArtifactStore, artifact_ids: list[str], source_ids: set[str]) -> tuple[ArtifactRef, ...]:
+    if len(set(artifact_ids)) != len(artifact_ids):
+        msg = "Fixed L0 input identities must be distinct"
+        raise ContractError(msg)
+    refs, seen_sources = [], set()
+    for identity in artifact_ids:
+        ref = store.resolve(identity)
+        metadata = store.verify(ref)["metadata"]
+        validate_level_metadata(metadata)
+        source = metadata.get("source_id")
+        if metadata["level"] != "L0" or source not in source_ids:
+            msg = "Each fixed L0 must be raw and have a matching source field/profile configuration"
+            raise ContractError(msg)
+        if source in seen_sources:
+            msg = "One run accepts one raw snapshot per source; compare raw versions in separate runs"
+            raise ContractError(msg)
+        seen_sources.add(source)
+        refs.append(ref)
+    return tuple(refs)
+
+
+def _partition_ids(path: Path, allowed_levels: frozenset[str] = frozenset({"L1"})) -> set[str]:
     parquet = pq.ParquetFile(path)
     names = parquet.schema_arrow.names
     if "text" not in names or not (
@@ -39,8 +60,8 @@ def _partition_ids(path: Path) -> set[str]:
     if len(set(ids)) != len(ids):
         msg = "Normalized L1 business identities must be unique"
         raise ContractError(msg)
-    if any(level != "L1" for level in table["level"].to_pylist()):
-        msg = "All fixed-input records must actually have level L1"
+    if not set(table["level"].to_pylist()) <= allowed_levels:
+        msg = "Fixed-input records do not match the allowed input data levels"
         raise ContractError(msg)
     return set(ids)
 
@@ -51,6 +72,7 @@ def resolve_l1_inputs(
     *,
     maximum_records: int | None = None,
     maximum_input_bytes: int | None = None,
+    allowed_levels: frozenset[str] = frozenset({"L1"}),
 ) -> tuple[ArtifactRef, ...]:
     if not artifact_ids or len(set(artifact_ids)) != len(artifact_ids):
         msg = "Fixed-L1 processing needs a nonempty list of distinct artifact IDs"
@@ -63,7 +85,7 @@ def resolve_l1_inputs(
         manifest = store.verify(ref)
         validate_level_metadata(manifest["metadata"])
         paths = sorted((store.root / ref.relative_path / "data").glob("*.parquet"))
-        if manifest["metadata"].get("level") != "L1" or not paths:
+        if manifest["metadata"].get("level") not in allowed_levels or not paths:
             msg = f"Use a sealed normalized L1 under schema {LEVEL_SCHEMA_VERSION}, not L0 raw files or a later level"
             raise ContractError(msg)
         if maximum_records is not None and manifest["counts"]["data"] > maximum_records:
@@ -74,7 +96,7 @@ def resolve_l1_inputs(
             msg = "Fixed L1 data shards exceed the configured input byte bound"
             raise ContractError(msg)
         for path in paths:
-            batch_ids = _partition_ids(path)
+            batch_ids = _partition_ids(path, allowed_levels)
             if identities & batch_ids:
                 msg = "Normalized L1 business identities must be unique across all inputs and shards"
                 raise ContractError(msg)

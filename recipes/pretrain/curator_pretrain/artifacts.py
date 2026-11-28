@@ -47,10 +47,14 @@ RECORD_COLUMN_TYPES = {
             "trace_source_locator",
             "source_payload_json",
             "language",
+            "id",
+            "trace_processing_profile",
+            "trace_processing_profile_sha256",
         }
     )
 }
 RECORD_COLUMN_TYPES["data_types"] = pa.list_(pa.string())
+RECORD_COLUMN_TYPES["trace_keep_fuzzy_duplicates"] = pa.bool_()
 
 
 def validate_tracing_columns(table: pa.Table) -> None:
@@ -108,7 +112,7 @@ def capture_code(repository: Path, recipe_dir: Path) -> tuple[dict[str, Any], by
     )
     sources = {}
     for path in sorted(recipe_dir.rglob("*")):
-        if path.is_file() and path.suffix in {".py", ".toml"} and "__pycache__" not in path.parts:
+        if path.is_file() and path.suffix in {".py", ".toml", ".json"} and "__pycache__" not in path.parts:
             sources[path.relative_to(repository).as_posix()] = path.read_bytes()
     versions = {}
     for name in (
@@ -224,8 +228,8 @@ class Snapshot:
         parquet = pq.ParquetFile(source)
         names = set(parquet.schema_arrow.names)
         if channel == "data":
-            if "text" not in names:
-                msg = "A text fragment cannot omit its document text"
+            if not {"text", "input_ids"} & names:
+                msg = "A document fragment needs text or tokenized input_ids"
                 raise ContractError(msg)
             validate_tracing_columns(parquet.read(columns=sorted(PROTECTED_COLUMNS & names)))
         folder = self.work / channel
@@ -259,10 +263,21 @@ class Snapshot:
             msg = "L1 and above need a materialized data table, including for empty results"
             raise ContractError(msg)
         for path in paths:
-            self._validate_corpus_partition(path, metadata["level"])
+            self._validate_corpus_partition(path, metadata["level"], metadata.get("representation", "text"))
+        if metadata.get("representation") == "tokenized":
+            self._validate_tokenized_parent(metadata, paths)
 
-    def _validate_corpus_partition(self, path: Path, level: str) -> None:
+    def _validate_corpus_partition(self, path: Path, level: str, representation: str = "text") -> None:
         parquet = pq.ParquetFile(path)
+        names = set(parquet.schema_arrow.names)
+        if representation == "tokenized":
+            if level < "L3":
+                msg = "Training tokenization starts after the jointly scored and clustered L3 boundary"
+                raise ContractError(msg)
+            self._validate_token_columns(parquet)
+        elif "text" not in names or "input_ids" in names:
+            msg = "The untokenized corpus must preserve text separately from the tokenized representation"
+            raise ContractError(msg)
         if level == "L2" and L3_ATTRIBUTE_COLUMNS & set(parquet.schema_arrow.names):
             msg = "L2 is unscored and unclustered; publish scoring/domain attributes separately and join them into L3"
             raise ContractError(msg)
@@ -279,6 +294,73 @@ class Snapshot:
                 raise ContractError(msg)
             for data_types in parquet.read(columns=["data_types"])["data_types"].to_pylist():
                 assert_level("L4", data_types)
+
+    @staticmethod
+    def _validate_token_columns(parquet: pq.ParquetFile) -> None:
+        if not {"input_ids", "token_count"} <= set(parquet.schema_arrow.names):
+            msg = "Tokenized L3 needs per-document input_ids and token_count in Parquet"
+            raise ContractError(msg)
+        table = parquet.read(columns=["input_ids", "token_count"])
+        ids, counts = table["input_ids"], table["token_count"]
+        if (
+            not (pa.types.is_list(ids.type) or pa.types.is_large_list(ids.type))
+            or not pa.types.is_integer(ids.type.value_type)
+            or not pa.types.is_integer(counts.type)
+            or ids.null_count
+            or counts.null_count
+        ):
+            msg = "Token IDs must be integer lists and token counts must be non-null integers"
+            raise ContractError(msg)
+        for values, count in zip(ids.to_pylist(), counts.to_pylist(), strict=True):
+            if not values or count != len(values) or any(value is None or not 0 <= value < 2**32 for value in values):
+                msg = "Token count must equal the complete document's nonnegative uint32-compatible token inventory"
+                raise ContractError(msg)
+
+    def _validate_tokenized_parent(self, metadata: dict[str, Any], paths: list[Path]) -> None:
+        parents = [ref for ref in self.application.inputs if ref.artifact_id == metadata["text_parent_artifact_id"]]
+        if len(parents) != 1:
+            msg = "Tokenized L3 must declare its one frozen untokenized L3 parent as an input"
+            raise ContractError(msg)
+        parent = parents[0]
+        parent_metadata = self.store.verify(parent)["metadata"]
+        if (
+            parent_metadata.get("level") != metadata["level"]
+            or parent_metadata.get("representation", "text") != "text"
+        ):
+            msg = "Tokenization preserves the data level and consumes the untokenized representation"
+            raise ContractError(msg)
+        for field in (
+            "quality_policy_artifact_id",
+            "domain_mapping_artifact_id",
+            "evaluation_manifest_sha256",
+            "dedup_reference_pool_artifact_id",
+        ):
+            if parent_metadata.get(field) != metadata.get(field):
+                msg = "Tokenization cannot change quality, domains or prior dedup/decontam evidence"
+                raise ContractError(msg)
+        key_fields = ["trace_record_id", "trace_content_hash", "domain_id"]
+        original = self.store.read_rows(parent)
+        quality_fields = {"quality_score", "quality_bucket"} & {
+            original_field for row in original for original_field in row
+        }
+        if any(not quality_fields <= set(pq.ParquetFile(path).schema_arrow.names) for path in paths):
+            msg = "Tokenized L3 must retain the text parent's quality fields"
+            raise ContractError(msg)
+        key_fields.extend(sorted(quality_fields))
+        output = [row for path in paths for row in pq.ParquetFile(path).read(columns=key_fields).to_pylist()]
+        expected = {row["trace_record_id"]: tuple(row.get(key) for key in key_fields[1:]) for row in original}
+        actual = {row["trace_record_id"]: tuple(row.get(key) for key in key_fields[1:]) for row in output}
+        if len(actual) != len(output) or len(expected) != len(original) or actual != expected:
+            msg = "Tokenized L3 must preserve every text-parent document exactly once, with unchanged hash/domain"
+            raise ContractError(msg)
+        if metadata["append_eod"]:
+            for path in paths:
+                if any(
+                    values[-1] != metadata["eod_token_id"]
+                    for values in pq.ParquetFile(path).read(columns=["input_ids"])["input_ids"].to_pylist()
+                ):
+                    msg = "Tokenized documents must end with the declared Qwen EOD token when append_eod=True"
+                    raise ContractError(msg)
 
     @staticmethod
     def _validate_scored_domains(parquet: pq.ParquetFile) -> None:

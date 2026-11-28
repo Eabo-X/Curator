@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
+from pathlib import Path
 from typing import Any
 
 from .config import validate_main_sources
 from .contracts import LEVEL_SCHEMA_VERSION, LEVELS, ContractError, EvalPendingError, level_requirements, require_eval
+from .eval_catalog import catalog_status
 from .extensions import ACTIVE_SLOTS, SLOTS
 
 CHECKS = {
@@ -152,29 +155,41 @@ def validation_plan(kind: str, eval_manifest: str | None = None) -> dict[str, An
     }
 
 
-def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | None = None) -> dict[str, Any]:
+def main_pipeline_plan(
+    config: dict[str, Any], *, input_artifacts: list[str] | None = None, raw_artifacts: list[str] | None = None
+) -> dict[str, Any]:
     if not input_artifacts:
         validate_main_sources(config)
     eval_reference = None
     if config.get("eval_manifest"):
-        eval_reference = require_eval(config["eval_manifest"])
+        with contextlib.suppress(EvalPendingError):
+            eval_reference = require_eval(config["eval_manifest"], catalog_path=config.get("eval_catalog"))
     pending = "eval_pending" if eval_reference is None else "integration_pending"
     return {
         "execution_framework": "nemo_curator",
         "level_schema_version": LEVEL_SCHEMA_VERSION,
         "level_requirements": {level: level_requirements(level) for level in sorted(LEVELS)},
         "l2_reference_scope": "frozen original dataset Pool and sealed user evaluation manifest",
-        "executable_boundaries": {"ingest": "L0", "normalize": "L1", "clean": "L1"},
+        "executable_boundaries": {
+            "ingest": "L0",
+            "normalize": "L1",
+            "clean": "L1",
+            "dedup": "L1",
+            "decontam": "L2_if_all_gates_complete",
+        },
         "source_submission_format": "parquet",
         "data_storage_format": "parquet",
         "main_entrypoint": "run",
         "reference_entrypoint": "run-reference",
         "cpu_fallback": False,
-        "input_mode": "fixed_l1" if input_artifacts else "sources",
+        "input_mode": "fixed_l0" if raw_artifacts else "fixed_l1" if input_artifacts else "sources",
+        "raw_artifacts": raw_artifacts or [],
         "input_artifacts": input_artifacts or [],
         "extension_slots": {"active": sorted(ACTIVE_SLOTS), "reserved": sorted(SLOTS - ACTIVE_SLOTS)},
         "configured_extensions": config.get("extensions", {}),
         "evaluation_status": pending,
+        "evaluation_catalog": catalog_status(Path(config["eval_catalog"])),
+        "processing_profiles_sha256": config["resolved_processing_profiles"]["file_sha256"],
         "stages": [
             {
                 "stage": 1,
@@ -202,15 +217,15 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
                 "stage": 2,
                 "name": "marin_exact_candidates_verify",
                 "output_level_until_decontamination": "L1",
-                "implementation": "marin_kernels_and_cpu_reference_only",
-                "state": "nemo_workflow_integration_pending",
+                "implementation": "nemo_exact_precomputed_hash_and_native_minhash_lsh_cc_with_marin_kernels",
+                "state": "linux_gpu_integration_validation_pending",
                 "native_defaults_are_marin_equivalent": False,
             },
             {
                 "stage": 2,
                 "name": "decontamination_and_final_selection",
                 "level_transition": "L1 -> L2 only after completed dedup and decontamination",
-                "implementation": "marin_integration_pending",
+                "implementation": "marin_feature_kernel_in_nemo_modify_score_filter_with_union_manifest_gate",
                 "state": pending,
             },
             {
@@ -233,6 +248,8 @@ def main_pipeline_plan(config: dict[str, Any], *, input_artifacts: list[str] | N
                 "stage": 4,
                 "name": "qwen_tokenization_and_climb_mix",
                 "input_level": "L3",
+                "representations": ["text_parquet", "qwen_tokenized_parquet"],
+                "tokenization_boundary": "after_joint_scoring_and_clustering; preserve_text_parent",
                 "implementation": "inventory_and_proposals_ready_training_adapters_pending",
                 "state": "blocked_by_stage_3",
                 "reuse": ["MegatronTokenizerWriter", "CLIMB steps 5-8"],

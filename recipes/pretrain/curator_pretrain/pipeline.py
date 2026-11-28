@@ -5,15 +5,17 @@ from __future__ import annotations
 
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .artifacts import ArtifactStore
 from .config import RECIPE_DIR, REPOSITORY, validate_main_sources
-from .contracts import ArtifactRef, ContractError, digest
+from .contracts import ArtifactRef, ContractError, digest, require_eval
 from .extensions import ACTIVE_SLOTS, resolve_extensions
 from .fragments import FragmentContext, adopt_fragments
-from .inputs import resolve_l1_inputs
+from .inputs import resolve_l0_inputs, resolve_l1_inputs
+from .profiles import common_policy, source_profile
 from .source_adapter import cleaned_level, nonempty_text, source_inventory
 from .tracking import TrackedRun
 
@@ -26,6 +28,20 @@ if TYPE_CHECKING:
     from .curator_stages import TrackedParquetShardWriter
 
 
+def restart_at_l1(level: str) -> str:
+    if level not in {"L1", "L2"}:
+        msg = "Only normalized, unscored L1/L2 can enter the dedup comparison Pool"
+        raise ContractError(msg)
+    return "L1"
+
+
+def completed_l2(level: str) -> str:
+    if level != "L1":
+        msg = "Decontamination publication consumes the completed L1 dedup result"
+        raise ContractError(msg)
+    return "L2"
+
+
 class MainPipeline(TrackedRun):
     def __init__(
         self,
@@ -33,7 +49,11 @@ class MainPipeline(TrackedRun):
         *,
         resume_run_id: str | None = None,
         input_artifacts: list[str] | None = None,
+        raw_artifacts: list[str] | None = None,
     ):
+        if input_artifacts and raw_artifacts:
+            msg = "Select fixed L0 or fixed L1 inputs, not both"
+            raise ContractError(msg)
         if not input_artifacts:
             validate_main_sources(config)
         if sys.platform != "linux":
@@ -56,6 +76,10 @@ class MainPipeline(TrackedRun):
             msg = "Contributor outputs must stay outside the source repository"
             raise ContractError(msg)
         self.components = resolve_extensions(config, RECIPE_DIR)
+        store = ArtifactStore(config["tracking_root"])
+        self.l0_refs = resolve_l0_inputs(
+            store, raw_artifacts or [], {source["source_id"] for source in config["sources"]}
+        )
         self.l1_refs = (
             resolve_l1_inputs(
                 ArtifactStore(config["tracking_root"]),
@@ -68,6 +92,7 @@ class MainPipeline(TrackedRun):
         )
         context = {
             "input_artifacts": [ref.to_dict() for ref in self.l1_refs],
+            "raw_artifacts": [ref.to_dict() for ref in self.l0_refs],
             "components": {
                 slot: [binding.describe() for binding in self.components[slot]] for slot in sorted(self.components)
             },
@@ -164,10 +189,15 @@ class MainPipeline(TrackedRun):
         return outputs
 
     def _normalize(self, source: dict[str, Any], raw: ArtifactRef) -> ArtifactRef:
-        from .curator_stages import SourceNormalizationReader
+        from nemo_curator.stages.text.filters.score_filter import Score
+        from nemo_curator.stages.text.modifiers.modifier import Modify
+
+        from .curator_stages import MarinWhitespaceModifier, SourceNormalizationReader
+        from .dedup import content_id
 
         provenance = self.store.verify(raw)["metadata"]
         root = self.store.root / raw.relative_path
+        profile = source_profile(self.config, source["source_id"])
         files = {
             str((root / "raw" / f"{item['file_order']:06d}-{item['name']}").resolve()): raw.artifact_id
             for item in provenance["files"]
@@ -185,16 +215,25 @@ class MainPipeline(TrackedRun):
                         raw_root=str(root),
                         context=self._context(snapshot, raw.artifact_id),
                         maximum_records=self.max_records,
+                        profile=profile,
+                    ),
+                    Modify(
+                        modifier_fn=MarinWhitespaceModifier(profile["policy"]["normalize"]["max_whitespace_run_chars"])
+                    ),
+                    Score(
+                        score_fn=[content_id, content_id],
+                        text_field=["text", "text"],
+                        score_field=["id", "trace_content_hash"],
                     ),
                     self._writer(snapshot, raw.artifact_id),
                 ],
                 source_normalization=True,
             )
             plan = {task._metadata["project_partition_id"] for task in tasks}
-            for channel in ("errors", "decisions"):
+            for channel in ("errors", "rejected", "decisions"):
                 receipts = [Path(task._metadata[f"project_{channel}_receipt"]) for task in outputs]
                 adopt_fragments(snapshot, receipts, plan, channel, source_normalization=True)
-            total = snapshot.counts["data"] + snapshot.counts["errors"]
+            total = snapshot.counts["data"] + snapshot.counts["errors"] + snapshot.counts["rejected"]
             if total > self.max_records:
                 msg = "Source exceeds the current coordinator record bound; distributed tracking joins are pending"
                 raise ContractError(msg)
@@ -205,12 +244,31 @@ class MainPipeline(TrackedRun):
                 "input_records": total,
                 "error_records": snapshot.counts["errors"],
                 "eligible_for_training": False,
+                "processing_profile": profile,
+                "source_local_exact_status": "pending"
+                if profile["policy"]["normalize"]["dedup_mode"] == "exact"
+                else "disabled_by_profile",
             }
 
         parameters = {
             key: source.get(key) for key in ("source_id", "text_field", "id_field", "language", "data_types")
         }
-        return self._execute("nemo_normalize:" + source["source_id"], parameters, (raw,), apply)
+        parameters["processing_profile"] = profile
+        mapped = self._execute("nemo_normalize:" + source["source_id"], parameters, (raw,), apply)
+        if profile["policy"]["normalize"]["dedup_mode"] == "none":
+            return mapped
+        marked = self._exact(mapped, "normalize_local_exact:" + source["source_id"])
+        return self._select(
+            "normalize_local_select:" + source["source_id"],
+            marked,
+            {"processing_profile": profile},
+            {
+                "source_id": source["source_id"],
+                "processing_profile": profile,
+                "source_local_exact_status": "completed",
+            },
+            reason_field="trace_selection_reason",
+        )
 
     def _map(
         self, name: str, parent: ArtifactRef, stages: list[ProcessingStage], parameters: dict[str, Any]
@@ -240,21 +298,32 @@ class MainPipeline(TrackedRun):
         return self._execute(name, parameters, (parent,), apply)
 
     def _clean(self, source: dict[str, Any], parent: ArtifactRef) -> ArtifactRef:
-        from nemo_curator.stages.text.filters.score_filter import Filter, Score
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+        from nemo_curator.stages.text.filters.score_filter import Score
         from nemo_curator.stages.text.modifiers.modifier import Modify
 
-        from .curator_stages import KEEP_FIELD, CleaningDecisionTap
+        from .curator_stages import KEEP_FIELD
         from .dedup import content_id
 
         cleaner = self.components["cleaner"][0]
+        if not self.config.get("extensions", {}).get("cleaner"):
+            profile = self.store.verify(parent)["metadata"].get("processing_profile") or source_profile(
+                self.config, source["source_id"]
+            )
+            cleaner = replace(
+                cleaner,
+                parameters={"max_whitespace_run_chars": profile["policy"]["normalize"]["max_whitespace_run_chars"]},
+            )
         namespace = f"{source['source_id']}:{parent.artifact_id}"
         changed = self._map(
             "nemo_clean_transform:" + namespace,
             parent,
             [
                 *cleaner.build(),
-                Score(score_fn=content_id, score_field="trace_content_hash"),
+                Score(
+                    score_fn=[content_id, content_id],
+                    text_field=["text", "text"],
+                    score_field=["id", "trace_content_hash"],
+                ),
                 Modify(modifier_fn=cleaned_level, input_fields="level"),
             ],
             {"component": cleaner.describe()},
@@ -265,7 +334,11 @@ class MainPipeline(TrackedRun):
                 changed,
                 [
                     *component.build(),
-                    Score(score_fn=content_id, score_field="trace_content_hash"),
+                    Score(
+                        score_fn=[content_id, content_id],
+                        text_field=["text", "text"],
+                        score_field=["id", "trace_content_hash"],
+                    ),
                     Modify(modifier_fn=cleaned_level, input_fields="level"),
                 ],
                 {"component": component.describe()},
@@ -278,6 +351,32 @@ class MainPipeline(TrackedRun):
             ],
             {"rule": "nonempty_text"},
         )
+        return self._select(
+            "nemo_clean_select:" + namespace,
+            marked,
+            {"rule": "nonempty_text"},
+            {
+                "source_id": source["source_id"],
+                "deduplication_status": "not_run",
+                "decontamination_status": "eval_pending",
+            },
+        )
+
+    def _select(  # noqa: PLR0913
+        self,
+        name: str,
+        marked: ArtifactRef,
+        parameters: dict[str, Any],
+        metadata: dict[str, Any],
+        *,
+        reason_field: str | None = None,
+        output_level: str = "L1",
+    ) -> ArtifactRef:
+        from nemo_curator.stages.text.filters.score_filter import Filter
+        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+        from nemo_curator.stages.text.modifiers.modifier import Modify
+
+        from .curator_stages import KEEP_FIELD, CleaningDecisionTap
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             tasks = self._artifact_tasks((marked,))
@@ -285,11 +384,17 @@ class MainPipeline(TrackedRun):
                 stages = [ParquetReaderStage(allow_empty=True)]
                 if channel == "data":
                     stages.append(
-                        CleaningDecisionTap(context=self._context(snapshot, marked.artifact_id, "decisions"))
+                        CleaningDecisionTap(
+                            context=self._context(snapshot, marked.artifact_id, "decisions"), reason_field=reason_field
+                        )
                     )
                 stages.extend(
                     [
                         Filter(filter_fn=bool, filter_field=KEEP_FIELD, invert=channel == "rejected"),
+                        Modify(
+                            modifier_fn=completed_l2 if output_level == "L2" and channel == "data" else restart_at_l1,
+                            input_fields="level",
+                        ),
                         self._writer(snapshot, marked.artifact_id, channel),
                     ]
                 )
@@ -306,28 +411,240 @@ class MainPipeline(TrackedRun):
                 msg = "Cleaning must account for every input record in retained, rejected and decision channels"
                 raise ContractError(msg)
             return {
-                "level": "L1",
+                "level": output_level,
                 "normalization_status": "completed",
-                "source_id": source["source_id"],
                 "eligible_for_training": False,
-                "deduplication_status": "integration_pending",
-                "decontamination_status": "eval_pending",
+                **metadata,
             }
 
-        return self._execute("nemo_clean_select:" + namespace, {"rule": "nonempty_text"}, (marked,), apply)
+        return self._execute(name, parameters, (marked,), apply)
+
+    def _join_detection(
+        self,
+        snapshot: Snapshot,
+        parent: ArtifactRef,
+        attributes: list[dict[str, Any]],
+    ) -> None:
+        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+
+        from .curator_stages import AttributeJoinStage
+
+        expected = self.store.verify(parent)["counts"]["data"]
+        if len(attributes) != expected:
+            msg = "Detection attributes must cover every input document"
+            raise ContractError(msg)
+        self._run_tasks(
+            snapshot,
+            self._artifact_tasks((parent,)),
+            [
+                ParquetReaderStage(allow_empty=True),
+                AttributeJoinStage(attributes=attributes),
+                self._writer(snapshot, parent.artifact_id),
+            ],
+        )
+        snapshot.write_rows("attributes", attributes)
+
+    def _exact(self, parent: ArtifactRef, namespace: str) -> ArtifactRef:
+        from .marin_nemo import exact_attributes
+
+        def apply(snapshot: Snapshot) -> dict[str, Any]:
+            rows = self.store.read_rows(parent)
+            attributes = exact_attributes(rows, snapshot.work / "native-exact")
+            for value in attributes:
+                value.update(
+                    {
+                        "trace_clean_keep": not value["exact_duplicate"],
+                        "trace_selection_reason": "exact_duplicate"
+                        if value["exact_duplicate"]
+                        else "exact_representative",
+                    }
+                )
+            self._join_detection(snapshot, parent, attributes)
+            return {"level": "L1", "normalization_status": "completed", "eligible_for_training": False}
+
+        return self._execute(
+            namespace,
+            {
+                "hash": "xxh3_128",
+                "canonical_order": ["source_id", "file_order", "row_group", "row_index", "trace_record_id"],
+            },
+            (parent,),
+            apply,
+        )
+
+    def _dedup(self, parent: ArtifactRef, reference: ArtifactRef) -> ArtifactRef:
+        from ._vendor.marin_cluster import ClusterDedupParams
+        from .dedup import MinHashParams, verify_candidates
+        from .marin_nemo import candidate_attributes, exact_attributes
+
+        policy = common_policy(self.config)["dedup"]
+
+        def apply(snapshot: Snapshot) -> dict[str, Any]:
+            rows = self.store.read_rows(parent)
+            exact = {a["trace_record_id"]: a for a in exact_attributes(rows, snapshot.work / "native-exact")}
+            candidates = candidate_attributes(rows, snapshot.work / "native-fuzzy", MinHashParams(**policy["minhash"]))
+            verified = verify_candidates(
+                rows, candidates, ClusterDedupParams(**policy["verification"]), **policy["limits"]
+            )
+            rows_by_id = {row["trace_record_id"]: row for row in rows}
+            attributes = []
+            for value in verified:
+                identity = value["trace_record_id"]
+                value.update(exact[identity])
+                row = rows_by_id[identity]
+                keep_fuzzy = row.get("trace_keep_fuzzy_duplicates")
+                if keep_fuzzy is None:
+                    keep_fuzzy = source_profile(self.config, row["trace_source_id"])["policy"]["dedup"][
+                        "keep_fuzzy_duplicates"
+                    ]
+                reason = (
+                    "exact_duplicate"
+                    if value["exact_duplicate"]
+                    else (
+                        "fuzzy_duplicate"
+                        if value["fuzzy_duplicate"] and not keep_fuzzy
+                        else "fuzzy_retained_by_profile"
+                        if value["fuzzy_duplicate"]
+                        else "not_marked_duplicate"
+                    )
+                )
+                value.update(
+                    {
+                        "trace_clean_keep": reason not in {"exact_duplicate", "fuzzy_duplicate"},
+                        "trace_selection_reason": reason,
+                        "fuzzy_retained_by_profile": bool(keep_fuzzy),
+                    }
+                )
+                attributes.append(value)
+            self._join_detection(snapshot, parent, attributes)
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "deduplication_status": "completed",
+                "dedup_reference_pool_artifact_id": reference.artifact_id,
+                "decontamination_status": "eval_pending",
+                "eligible_for_training": False,
+            }
+
+        marked = self._execute(
+            "nemo_marin_dedup", {"policy": policy, "reference_pool": reference.to_dict()}, (parent,), apply
+        )
+        return self._select(
+            "nemo_marin_dedup_select",
+            marked,
+            {"policy": policy},
+            {
+                "deduplication_status": "completed",
+                "dedup_reference_pool_artifact_id": reference.artifact_id,
+                "decontamination_status": "eval_pending",
+            },
+            reason_field="trace_selection_reason",
+        )
+
+    def _decontam(self, parent: ArtifactRef, sample: ArtifactRef, reference: ArtifactRef) -> ArtifactRef:
+        from nemo_curator.stages.text.filters.score_filter import Score
+        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+        from nemo_curator.stages.text.modifiers.modifier import Modify
+
+        from .contracts import file_sha256
+        from .decontamination import (
+            build_eval_index,
+            common_feature_drop_sets,
+            contamination_reason,
+            keep_uncontaminated,
+            load_bloom,
+            marker,
+        )
+
+        evaluation = require_eval(self.config.get("eval_manifest"), catalog_path=self.config.get("eval_catalog"))
+        if evaluation["catalog_sha256"] != self.config["eval_catalog_sha256"]:
+            msg = "Evaluation catalog changed after configuration was frozen"
+            raise ContractError(msg)
+        if evaluation["manifest_sha256"] != self.config.get("eval_manifest_sha256"):
+            msg = "Evaluation manifest changed after configuration was frozen"
+            raise ContractError(msg)
+        policy = common_policy(self.config)["decontamination"]
+
+        def apply(snapshot: Snapshot) -> dict[str, Any]:
+            cache = build_eval_index(evaluation, snapshot.work / "eval-index", policy, self._executor())
+            drops, evidence = common_feature_drop_sets(
+                self.store.read_rows(sample), load_bloom(str(cache), file_sha256(cache)), policy
+            )
+            snapshot.write_rows("attributes", evidence)
+            stages = [
+                ParquetReaderStage(allow_empty=True),
+                Modify(
+                    modifier_fn=marker(cache, policy, drops),
+                    input_fields=[["text", "trace_source_id"]],
+                    output_fields="trace_decon_result",
+                ),
+                Score(
+                    score_fn=[keep_uncontaminated, contamination_reason],
+                    text_field=["trace_decon_result", "trace_decon_result"],
+                    score_field=["trace_clean_keep", "trace_selection_reason"],
+                ),
+                self._writer(snapshot, parent.artifact_id),
+            ]
+            self._run_tasks(snapshot, self._artifact_tasks((parent,)), stages)
+            if snapshot.counts["data"] != self.store.verify(parent)["counts"]["data"]:
+                msg = "Decontamination must emit a result for every deduplicated input"
+                raise ContractError(msg)
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "deduplication_status": "completed",
+                "decontamination_status": "detected",
+                "eligible_for_training": False,
+                "evaluation_manifest_sha256": evaluation["manifest_sha256"],
+                "eval_catalog_sha256": evaluation["catalog_sha256"],
+            }
+
+        marked = self._execute(
+            "nemo_marin_decontamination",
+            {
+                "policy": policy,
+                "eval_manifest": evaluation,
+                "sample_pool": sample.to_dict(),
+                "reference_pool": reference.to_dict(),
+            },
+            (parent, sample),
+            apply,
+        )
+        return self._select(
+            "nemo_marin_decontamination_select",
+            marked,
+            {"policy": policy},
+            {
+                "deduplication_status": "completed",
+                "decontamination_status": "completed",
+                "quality_scoring_status": "not_run",
+                "clustering_status": "not_run",
+                "dedup_reference_pool_artifact_id": reference.artifact_id,
+                "evaluation_manifest_sha256": evaluation["manifest_sha256"],
+                "eval_catalog_sha256": evaluation["catalog_sha256"],
+            },
+            reason_field="trace_selection_reason",
+            output_level="L2",
+        )
 
     def _merge(self, refs: tuple[ArtifactRef, ...]) -> ArtifactRef:
         from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+        from nemo_curator.stages.text.modifiers.modifier import Modify
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             if sum(self.store.verify(ref)["counts"]["data"] for ref in refs) > self.max_records:
                 msg = "Combined corpus exceeds the current tracking coordinator bound"
+                raise ContractError(msg)
+            identities = [row["trace_record_id"] for ref in refs for row in self.store.read_rows(ref)]
+            if len(set(identities)) != len(identities):
+                msg = "Comparison inputs overlap in business record IDs; use a fixed background Pool excluding the tested L1 source, rather than comparing a document to its own previous version"
                 raise ContractError(msg)
             self._run_tasks(
                 snapshot,
                 self._artifact_tasks(refs),
                 [
                     ParquetReaderStage(allow_empty=True),
+                    Modify(modifier_fn=restart_at_l1, input_fields="level"),
                     self._writer(snapshot),
                 ],
             )
@@ -340,51 +657,117 @@ class MainPipeline(TrackedRun):
             }
 
         return self._execute(
-            "nemo_merge_sources", {"input_artifact_ids": [ref.artifact_id for ref in refs]}, refs, apply
+            "nemo_merge_sources:" + digest([ref.artifact_id for ref in refs])[:16],
+            {"input_artifact_ids": [ref.artifact_id for ref in refs]},
+            refs,
+            apply,
         )
+
+    def _reference_input(self, until: str) -> ArtifactRef | None:
+        if until not in {"dedup", "decontam"}:
+            return None
+        identity = self.config.get("dedup", {}).get("reference_pool_artifact_id")
+        if not identity:
+            msg = "Dedup requires an explicit sealed original reference Pool; it cannot silently compare only the new source"
+            raise ContractError(msg)
+        reference = resolve_l1_inputs(
+            self.store,
+            [identity],
+            maximum_records=self.max_records,
+            maximum_input_bytes=self.max_input_bytes,
+            allowed_levels=frozenset({"L1", "L2"}),
+        )[0]
+        if until == "decontam":
+            require_eval(self.config.get("eval_manifest"), catalog_path=self.config.get("eval_catalog"))
+        return reference
+
+    def _raw_sources(self, reference: ArtifactRef | None) -> tuple[list[dict[str, Any]], list[ArtifactRef]]:
+        sources = [] if self.l1_refs else self.config["sources"]
+        if self.l0_refs:
+            by_id = {source["source_id"]: source for source in sources}
+            sources = [by_id[self.store.verify(ref)["metadata"]["source_id"]] for ref in self.l0_refs]
+            input_bytes = sum(
+                item["bytes"] for ref in self.l0_refs for item in self.store.verify(ref)["metadata"]["files"]
+            )
+        else:
+            input_bytes = sum(Path(name).stat().st_size for source in sources for name in source["files"])
+        for ref in (*self.l1_refs, *((reference,) if reference else ())):
+            input_bytes += sum(
+                path.stat().st_size for path in (self.store.root / ref.relative_path / "data").glob("*.parquet")
+            )
+        if input_bytes > self.max_input_bytes:
+            msg = "Candidate and reference inputs exceed the current coordinator byte bound"
+            raise ContractError(msg)
+        raw_refs = list(self.l0_refs)
+        if not raw_refs:
+            raw_refs = [self._ingest(source, source_inventory(source)) for source in sources]
+        return sources, raw_refs
+
+    def _prepare_sources(
+        self, sources: list[dict[str, Any]], raw_refs: list[ArtifactRef], until: str
+    ) -> list[ArtifactRef]:
+        normalized, cleaned = list(self.l1_refs), []
+        if until != "normalize":
+            for index, ref in enumerate(self.l1_refs):
+                source_id = self.store.verify(ref)["metadata"].get("source_id", f"fixed_l1_{index}")
+                cleaned.append(self._clean({"source_id": source_id}, ref))
+        for source, raw in zip(sources, raw_refs, strict=True):
+            ref = self._normalize(source, raw)
+            normalized.append(ref)
+            if until != "normalize":
+                cleaned.append(self._clean(source, ref))
+        return normalized if until == "normalize" else cleaned
 
     def _run(self, until: str) -> dict[str, Any]:
         from nemo_curator.core.client import RayClient
 
-        if until not in {"ingest", "normalize", "clean"}:
-            msg = "The NeMo composition currently stops at ingest/normalize/clean; Marin dedup integration is pending"
+        if until not in {"ingest", "normalize", "clean", "dedup", "decontam"}:
+            msg = "The NeMo composition supports ingest/normalize/clean/dedup/decontam"
+            raise ContractError(msg)
+        reached_slots = (
+            {"dedup", "decontamination"} if until == "decontam" else {"dedup"} if until == "dedup" else set()
+        )
+        if any(self.components[slot] for slot in reached_slots):
+            msg = "This global-workflow extension slot is registration-only; a selected replacement cannot be silently replaced by the builtin workflow"
             raise ContractError(msg)
         if self.l1_refs and until == "ingest":
             msg = "Fixed L1 inputs are already normalized; use normalize or clean, not the L0 ingest boundary"
             raise ContractError(msg)
-        sources = [] if self.l1_refs else self.config["sources"]
-        if sum(Path(name).stat().st_size for source in sources for name in source["files"]) > self.max_input_bytes:
-            msg = "Input exceeds the current coordinator byte bound"
-            raise ContractError(msg)
-        inventories = [source_inventory(source) for source in sources]
-        raw_refs = [self._ingest(source, inventory) for source, inventory in zip(sources, inventories, strict=True)]
+        reference = self._reference_input(until)
+        sources, raw_refs = self._raw_sources(reference)
         if until == "ingest":
             return {
                 **self._finish(raw_refs, "stopped_after_ingest"),
                 "eligible_for_training": False,
                 "next_stage": "normalize",
             }
-        normalized, cleaned = [], []
         with RayClient(include_dashboard=False):
-            if self.l1_refs:
-                normalized.extend(self.l1_refs)
-                if until == "clean":
-                    for index, ref in enumerate(self.l1_refs):
-                        source_id = self.store.verify(ref)["metadata"].get("source_id", f"fixed_l1_{index}")
-                        cleaned.append(self._clean({"source_id": source_id}, ref))
-            for source, raw in zip(sources, raw_refs, strict=True):
-                ref = self._normalize(source, raw)
-                normalized.append(ref)
-                if until == "clean":
-                    cleaned.append(self._clean(source, ref))
-            refs = [self._merge(tuple(cleaned))] if until == "clean" else normalized
+            prepared = self._prepare_sources(sources, raw_refs, until)
+            if until == "normalize":
+                refs = prepared
+            else:
+                union = self._merge((*prepared, *((reference,) if reference else ())))
+                refs = [self._dedup(union, reference)] if reference else [union]
+                if until == "decontam":
+                    refs = [self._decontam(refs[0], union, reference)]
         result = self._finish(
-            refs, "marin_workflow_integration_pending" if until == "clean" else "stopped_after_normalize"
+            refs,
+            {
+                "normalize": "stopped_after_normalize",
+                "clean": "stopped_after_clean",
+                "dedup": "dedup_completed_eval_pending",
+                "decontam": "l2_completed_quality_and_clustering_pending",
+            }[until],
         )
         return {
             **result,
             "eligible_for_training": False,
-            "next_stage": "marin_dedup_workflow" if until == "clean" else "clean",
+            "next_stage": {
+                "normalize": "clean",
+                "clean": "dedup",
+                "dedup": "decontam",
+                "decontam": "quality_scoring_and_domains",
+            }[until],
             "pending_extensions": {
                 slot: [f"{binding.spec.name}@{binding.spec.version}" for binding in bindings]
                 for slot, bindings in self.components.items()

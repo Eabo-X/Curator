@@ -28,6 +28,7 @@ LEVEL_REQUIRED_STATUSES = {
     "L4": {"specialized_validation_status": "passed"},
 }
 L3_ATTRIBUTE_COLUMNS = frozenset({"quality_score", "quality_bucket", "domain_id", "cluster_id", "embedding"})
+L3_REPRESENTATIONS = frozenset({"text", "tokenized"})
 DATA_TYPES = frozenset({"web", "code", "math", "synthetic", "long_context", "reasoning", "agentic", "other"})
 PROTECTED_COLUMNS = frozenset(
     {
@@ -120,7 +121,34 @@ def _require_artifact_identity(metadata: dict[str, Any], field: str) -> None:
     validate_id(identity)
 
 
+def _validate_tokenizer_metadata(metadata: dict[str, Any]) -> None:
+    _require_artifact_identity(metadata, "text_parent_artifact_id")
+    if (
+        not isinstance(metadata.get("tokenizer_id"), str)
+        or not metadata["tokenizer_id"].startswith("Qwen/")
+        or not isinstance(metadata.get("tokenizer_revision"), str)
+        or not metadata["tokenizer_revision"]
+        or not isinstance(metadata.get("tokenizer_assets_sha256"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", metadata["tokenizer_assets_sha256"])
+    ):
+        msg = "L3 tokenized output requires a fixed Qwen tokenizer revision and asset checksum"
+        raise ContractError(msg)
+    if not all(isinstance(metadata.get(field), bool) for field in ("add_special_tokens", "append_eod")):
+        msg = "Tokenized L3 must freeze add_special_tokens and append_eod"
+        raise ContractError(msg)
+    if metadata["append_eod"] and (
+        not isinstance(metadata.get("eod_token_id"), int)
+        or isinstance(metadata["eod_token_id"], bool)
+        or not 0 <= metadata["eod_token_id"] < 2**32
+    ):
+        msg = "Appending EOD requires the pinned Qwen EOD token ID"
+        raise ContractError(msg)
+
+
 def _validate_level_evidence(metadata: dict[str, Any], level: str) -> None:
+    if level < "L3" and metadata.get("representation", "text") != "text":
+        msg = "Training tokenization is a derivative of jointly scored and clustered L3"
+        raise ContractError(msg)
     evaluation_hash = metadata.get("evaluation_manifest_sha256")
     if level >= "L2" and not (isinstance(evaluation_hash, str) and re.fullmatch(r"[a-f0-9]{64}", evaluation_hash)):
         msg = "L2 and above require the consumed sealed evaluation manifest SHA-256"
@@ -130,6 +158,12 @@ def _validate_level_evidence(metadata: dict[str, Any], level: str) -> None:
     if level >= "L3":
         for field in ("quality_policy_artifact_id", "domain_mapping_artifact_id"):
             _require_artifact_identity(metadata, field)
+        representation = metadata.get("representation", "text")
+        if representation not in L3_REPRESENTATIONS:
+            msg = "L3 representations are text or tokenized; both retain data level L3"
+            raise ContractError(msg)
+        if representation == "tokenized":
+            _validate_tokenizer_metadata(metadata)
     if level == "L4":
         assert_level(level, metadata.get("data_types", []))
         _require_artifact_identity(metadata, "specialized_validation_artifact_id")
@@ -151,30 +185,8 @@ def validate_level_metadata(metadata: dict[str, Any]) -> None:
     _validate_level_evidence(metadata, level)
 
 
-def require_eval(manifest_path: str | None) -> dict[str, Any]:
+def require_eval(manifest_path: str | None, *, catalog_path: str | None = None) -> dict[str, Any]:
     """Validate metadata and actual bytes; never substitute a reference benchmark list."""
-    if not manifest_path:
-        msg = "eval_pending: the user has not supplied an evaluation manifest"
-        raise EvalPendingError(msg)
-    path = Path(manifest_path).resolve(strict=True)
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    if manifest.get("status") != "sealed" or not manifest.get("eval_suite_id") or not manifest.get("revision"):
-        msg = "Evaluation manifest must be sealed and have a suite ID and revision"
-        raise ContractError(msg)
-    entries = manifest.get("files")
-    if not isinstance(entries, list) or not entries:
-        msg = "An evaluation manifest must contain actual files"
-        raise ContractError(msg)
-    for entry in entries:
-        rel = Path(entry["path"])
-        if rel.is_absolute() or ".." in rel.parts:
-            msg = "Evaluation file paths must stay inside the manifest directory"
-            raise ContractError(msg)
-        payload = (path.parent / rel).resolve(strict=True)
-        if not payload.is_relative_to(path.parent) or file_sha256(payload) != entry.get("sha256"):
-            msg = f"Evaluation bytes do not match their manifest: {rel}"
-            raise ContractError(msg)
-        if not entry.get("revision") or not entry.get("extraction_policy_version"):
-            msg = "Each evaluation input needs a revision and extraction policy"
-            raise ContractError(msg)
-    return {**manifest, "manifest_sha256": file_sha256(path)}
+    from .eval_catalog import DEFAULT_CATALOG, check_eval_manifest
+
+    return check_eval_manifest(manifest_path, Path(catalog_path) if catalog_path else DEFAULT_CATALOG)

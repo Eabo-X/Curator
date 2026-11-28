@@ -17,27 +17,6 @@ from .contracts import MARIN_COMMIT, ContractError
 if TYPE_CHECKING:
     from types import ModuleType
 
-FUZZY_EXEMPT_SOURCES = frozenset(
-    {
-        "biocollection/free_text_stream",
-        "biocollection/instruction_stream",
-        "biocorpus",
-        "cp/data_provenance",
-        "davinci-dev/ctx-native",
-        "dna/functional-regions",
-        "massive_function_calling",
-        "nemotron_legal/globalcit",
-        "nemotron_specialized_v1_1/code_concepts",
-        "nemotron_specialized_v1_1/economics",
-        "nemotron_specialized_v1_1/formal_logic",
-        "nemotron_specialized_v1_1/multiple_choice",
-        "nemotron_specialized_v1_2/fact_seeking",
-        "nemotron_specialized_v1_2/generative",
-        "nemotron_specialized_v1_2/multiple_choice",
-        "swe-rebench-contree",
-    }
-)
-
 
 @dataclass(frozen=True)
 class MinHashParams:
@@ -67,15 +46,22 @@ def content_id(text: str) -> str:
     return xxhash.xxh3_128_hexdigest(text.encode("utf-8"))
 
 
+def canonical_source_order(row: dict[str, Any]) -> tuple[Any, ...]:
+    locator = json.loads(row["trace_source_locator"])
+    return (
+        row["trace_source_id"],
+        locator["file_order"],
+        locator.get("row_group", 0),
+        locator["row_index"],
+        row["trace_record_id"],
+    )
+
+
 def mark_exact(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     representatives: dict[str, str] = {}
     attributes = []
 
-    def source_order(row: dict[str, Any]) -> tuple[str, int, int, int]:
-        locator = json.loads(row["trace_source_locator"])
-        return row["trace_source_id"], locator["file_order"], locator.get("row_group", 0), locator["row_index"]
-
-    for row in sorted(rows, key=source_order):
+    for row in sorted(rows, key=canonical_source_order):
         key = row["trace_content_hash"]
         record_id = row["trace_record_id"]
         representative = representatives.setdefault(key, record_id)
@@ -108,6 +94,42 @@ def _check_native(dupekit: ModuleType) -> None:
     actual_clean = dupekit.transform(pa.RecordBatch.from_pydict({"text": ["  NAÏVE\u2003CAFÉ...  ", "ΟΣ"]}), [clean])
     if actual_clean["clean"].to_pylist() != ["naïve café", "ος"]:
         msg = "Native CleanText differs from the pinned Marin Unicode rules"
+        raise ContractError(msg)
+    # Pinned Rust compute_lsh hashes eleven native uint64s per band with XXH3-64.
+    band_batch = pa.RecordBatch.from_pydict(
+        {"signature": [list(range(286))]}, schema=pa.schema([("signature", pa.list_(pa.uint64()))])
+    )
+    band_stage = dupekit.Transformation.MinHashLSH(input_col="signature", output_col="buckets", num_bands=26)
+    expected_bands = [
+        1824298142554521503,
+        12753869249253939112,
+        17743060507621617101,
+        13336528436800100030,
+        8557510033260007857,
+        11541467642399405938,
+        1208335052637171467,
+        3109772628214570102,
+        6185006077646788784,
+        8902089963106785520,
+        7507493445892881606,
+        17392752796330395544,
+        12366048273753586802,
+        5747140003173259985,
+        17198170675529431796,
+        15054546803165574566,
+        5875254662553544532,
+        12166180957480275701,
+        8923876191862859119,
+        7694700664712688849,
+        7118596160840616832,
+        4102064853720607932,
+        15362925997944397246,
+        1309622814484381650,
+        7575265451723902658,
+        17831449458628746141,
+    ]
+    if dupekit.transform(band_batch, [band_stage])["buckets"][0].as_py() != expected_bands:
+        msg = "Native LSH band hashing differs from the pinned Marin little-endian baseline"
         raise ContractError(msg)
 
 
@@ -188,11 +210,13 @@ def cluster_candidates(rows: list[dict[str, Any]], signatures: list[dict[str, An
     return result
 
 
-def verify_candidates(
+def verify_candidates(  # noqa: PLR0913
     rows: list[dict[str, Any]],
     candidates: list[dict[str, Any]],
     params: ClusterDedupParams | None = None,
     maximum_document_chars: int = 8_388_608,
+    maximum_cluster_chars: int = 268_435_456,
+    max_cluster_size: int = 100_000,
 ) -> list[dict[str, Any]]:
     params = params or ClusterDedupParams()
     by_id = {row["trace_record_id"]: row for row in rows}
@@ -208,7 +232,19 @@ def verify_candidates(
         groups[attribute["dup_cluster_id"]].append(attribute)
     output = []
     for cluster_id, attributes in sorted(groups.items()):
-        attributes.sort(key=lambda a: (by_id[a["trace_record_id"]]["trace_content_hash"], a["trace_record_id"]))
+        if (
+            len(attributes) >= max_cluster_size
+            or sum(min(len(by_id[a["trace_record_id"]]["text"]), maximum_document_chars) for a in attributes)
+            > maximum_cluster_chars
+        ):
+            msg = "Marin large-cluster splitting/batching requires distributed integration; no silent truncation"
+            raise ContractError(msg)
+        attributes.sort(
+            key=lambda a: (
+                by_id[a["trace_record_id"]]["trace_content_hash"],
+                canonical_source_order(by_id[a["trace_record_id"]]),
+            )
+        )
         texts = [by_id[a["trace_record_id"]]["text"][:maximum_document_chars] for a in attributes]
         removals = resolve_duplicate_clusters(texts, find_candidate_duplicates(texts, params), params)
         removed = {r.member_index: r for r in removals}
@@ -242,7 +278,7 @@ def select_dedup_preview(
     """A pending-eval preview; exemptions never erase detection evidence."""
     kept, rejected, decisions = [], [], []
     for row in rows:
-        exempt = row["trace_source_id"] in FUZZY_EXEMPT_SOURCES
+        exempt = bool(row.get("trace_keep_fuzzy_duplicates", False))
         if row.get("exact_duplicate"):
             reason, keep = "exact_duplicate", False
         elif row.get("fuzzy_duplicate") and not exempt:
