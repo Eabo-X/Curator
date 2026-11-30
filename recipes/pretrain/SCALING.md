@@ -41,7 +41,15 @@ Parquet footer 的 `total_uncompressed_size` 是列编码未压缩字节数，�
 
 0.7.1 的 raw Parquet normalize 按固定 Marin/Zephyr Reader 读取全部物理列，包括 Pandas 元数据标成索引的列。旧路径经过 `pd.concat(ignore_index=True)` 会丢掉这些索引列；这不是应当保留的 Marin 规则。新批读与 pinned `iter_parquet_row_groups` 的实际记录值对照，普通列同时与旧 Reader 对照。`bare/drop_fields` 等 profile 仍决定后续字段映射；原始 L0 不改写。
 
+项目 Stage 与 Parquet 写出的交接还会移除 schema 中的 `pandas` 解释元数据，保留全部物理字段、值与其他 schema metadata。Pandas 2.2 的 `list<...>[pyarrow]` 等 dtype 元数据不能可靠地再次解析；只换读批仍会让 `data_types`、嵌套属性或空批次在后续转换时报错。该适配限定在项目 Stage，不改变 NeMo `DocumentBatch` 的全局接口。
+
 这属于明确的兼容性修正，不能写成所有输入都与旧版本相同。若既有 L1 经旧路径丢失索引列，从同一冻结 L0 用新代码创建新 L1；旧产物保持原件，不把旧结果改标新版本。之后仍按完整的 dedup/decontam、L3 和训练验收边界推进。
+
+## CPU 与 GPU 的执行边界
+
+CPU 承担接入、Parquet 解码、规则处理和 DF 等工作。当前主线复用 NeMo GPU exact/fuzzy 组件；只要来源 profile 的 `normalize.dedup_mode=exact`，即使停止在 normalize/clean，也需要 CUDA exact 环境，`preflight` 会检查。CPU 核数不能替代 GPU 显存、shuffle 或 connected-components 的资源。不能为了让 CPU 检查通过而把来源改成 `marin_no_local_exact`；该 profile 是版本化处理策略，只在来源政策允许时使用。
+
+Arrow 前缀与 band 键只减少 CPU 中间对象；dupekit、主机到 GPU 传输、GPU shuffle 和最终核验仍需分别测量。一个 CPU 算子的加速比不是 GPU 或整条管线的加速比。
 
 ## 多核调度与存储
 

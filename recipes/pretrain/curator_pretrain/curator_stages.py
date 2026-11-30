@@ -28,11 +28,20 @@ if TYPE_CHECKING:
 KEEP_FIELD = "trace_clean_keep"
 
 
+def _physical_table(batch: DocumentBatch) -> pa.Table:
+    """Keep physical fields, without fragile Pandas extension-dtype/index metadata."""
+    table = batch.to_pyarrow()
+    metadata = table.schema.metadata
+    if metadata and b"pandas" in metadata:
+        table = table.replace_schema_metadata({key: value for key, value in metadata.items() if key != b"pandas"})
+    return table
+
+
 def write_native_fragment(
     context: FragmentContext, partition_id: str, batch: DocumentBatch, *, framework_task_id: str
 ) -> Path:
     """Delegate Parquet formatting to NeMo; add only the immutable commit receipt."""
-    table = batch.to_pyarrow()
+    table = _physical_table(batch)
     types = {**RECORD_COLUMN_TYPES, KEEP_FIELD: pa.bool_()}
     types["trace_rule_decision"] = pa.struct(
         [
@@ -123,7 +132,7 @@ class ClearRuleSignals(ProcessingStage[DocumentBatch, DocumentBatch]):
         return ["data"], []
 
     def process(self, batch: DocumentBatch) -> DocumentBatch:
-        table = batch.to_pyarrow()
+        table = _physical_table(batch)
         stale = [
             name
             for name in table.column_names
@@ -152,7 +161,7 @@ class MarinNormalizationOrderStage(ProcessingStage[DocumentBatch, DocumentBatch]
     def process(self, batch: DocumentBatch) -> DocumentBatch:
         return DocumentBatch(
             dataset_name=batch.dataset_name,
-            data=batch.to_pyarrow().sort_by([("id", "ascending"), ("trace_record_id", "ascending")]),
+            data=_physical_table(batch).sort_by([("id", "ascending"), ("trace_record_id", "ascending")]),
             _metadata=batch._metadata,
             _stage_perf=batch._stage_perf,
         )
@@ -272,7 +281,7 @@ class CleaningDecisionTap(ProcessingStage[DocumentBatch, DocumentBatch]):
                 if self.reason_field
                 else ("nonempty_text" if row[KEEP_FIELD] else "empty_text"),
             }
-            for row in batch.to_pyarrow().select(self.inputs()[1]).to_pylist()
+            for row in _physical_table(batch).select(self.inputs()[1]).to_pylist()
         ]
         receipt = write_native_fragment(
             self.context,
@@ -317,7 +326,7 @@ class AttributeJoinStage(ProcessingStage[DocumentBatch, DocumentBatch]):
         return ["data"], self.columns
 
     def process(self, batch: DocumentBatch) -> DocumentBatch:
-        table = batch.to_pyarrow()
+        table = _physical_table(batch)
         ids = table["trace_record_id"].to_pylist()
         if not self.mapping.keys() >= set(ids):
             msg = "Attributes must cover every input record ID"
@@ -402,7 +411,7 @@ class EvalFeatureStage(ProcessingStage[DocumentBatch, DocumentBatch]):
     def process(self, batch: DocumentBatch) -> DocumentBatch:
         from .decontamination import eval_feature_rows
 
-        rows = list(eval_feature_rows(batch.to_pyarrow().to_pylist(), self.entry, self.policy))
+        rows = list(eval_feature_rows(_physical_table(batch).to_pylist(), self.entry, self.policy))
         schema = pa.schema([("hash", pa.uint64()), ("target_id", pa.string()), ("eval_id", pa.string())])
         return DocumentBatch(
             data=pa.Table.from_pylist(rows, schema=schema),
