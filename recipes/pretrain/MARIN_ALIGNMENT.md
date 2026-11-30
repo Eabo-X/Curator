@@ -29,7 +29,7 @@
 
 raw Parquet 改用 NeMo Reader 的 Arrow 批接口，按固定 Zephyr `iter_parquet_row_groups` 保留物理列；不再经过会丢弃 Pandas 索引列的 `pd.concat(ignore_index=True)`。普通列与旧 Reader 对照，索引列场景以 pinned Marin 为准。旧 L1 不覆盖，从冻结 L0 建新版本。项目 Arrow 交接去掉易失效的 Pandas dtype/index 解释元数据，保留物理列和其他 metadata，避免列表标签及空批次回转失败。读批、线程数和有界 footer 队列是工程参数，不能改变逻辑分区、DF 取样或匹配参数；详见 [SCALING.md](SCALING.md)。
 
-0.7.1 的增量验证包括 13 项 CPU 对照，以及真实 Linux 下 Reader、AttributeJoin、Filter、Modify、Writer 的混合保留、全保留、全排除、空输入交接；Pandas 列表元数据问题已复现并修正。这些证据仍不能替代 Ray 调度、GPU 去重或真实 L2 全流程验收。
+0.7.1 的增量验证包括 14 项 CPU 对照，以及真实 Linux 下 Reader、AttributeJoin、Filter、Modify、Writer 的混合保留、全保留、全排除、空输入交接；Pandas 列表元数据问题已复现并修正。另已通过真实 NeMo/Xenna 的 2 CPU、0 GPU 三阶段管线，验证三个文件分片（含空分片）的追踪 ID、完整三 channel、内容校验和数量守恒。这些证据仍不能替代 GPU 去重、多节点扩展或真实 L2 全流程验收。
 
 ## 哪些仍然不能标“完成”
 

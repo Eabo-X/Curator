@@ -55,7 +55,7 @@ Arrow 前缀与 band 键只减少 CPU 中间对象；dupekit、主机到 GPU 传
 
 设可分配 CPU 为 `C`，可供本阶段使用的内存为 `M`；单 worker 所需 CPU 为 `c`，实测峰值内存含安全余量为 `m`；共享盘允许的有效并发为 `I`，本阶段可独立执行的任务数为 `N`。worker 数 `W` 应满足 `W ≤ min(floor(C/c), floor(M/m), I, N)`。内存量必须用同一单位；不要用机器总内存替代任务的 cgroup 限额。固定 Marin normalize 的资源参考为 **2 CPU / 32g RAM / 10g disk 每 worker**；当前 NeMo 的 Stage 资源声明并不会自动继承这份 Zephyr 配置。
 
-- Xenna 的 `executor_config.max_workers_per_stage` 是每阶段 worker 上限，默认不额外指定；`cpu_allocation_percentage` 是供 pipeline 使用的 CPU 比例，原生默认 0.95；`execution_mode` 默认 `streaming`。这些只对 Xenna 生效。不要把 Xenna 的键复制进 Ray Data 配置后假设生效。
+- Xenna 的 `cpu_allocation_percentage` 是供 pipeline 使用的 CPU 比例，原生默认 **0.95**；`execution_mode` 选择 `streaming/batch`，默认 **streaming**；`autoscale_interval_s` 是 streaming 自动调整资源的间隔，默认 **180 秒**。Stage 用 `num_workers()` 固定总 worker 数，或用 `num_workers_per_node()` 声明每节点数量，二者互斥，默认均为 `None`、由后端分配。当前 NeMo 没有接线 `executor_config.max_workers_per_stage`，项目配置会拒绝这个键，不能把它当并发上限。不要把 Xenna 的键复制进 Ray Data 配置后假设生效。
 - Ray Data 的 worker 池由 Stage 的 `num_workers()`、`num_workers_per_node()`、`ray_stage_spec()` 和 `Resources` 控制；当前项目不接受一个通用的“256 workers”键来代替这些接口。NeMo 的 `Resources.cpus` 是调度请求，不是对 Python/Rust/BLAS 子线程的硬限制。
 - 在启动进程前按实际内核控制 `OMP_NUM_THREADS`、`MKL_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`RAYON_NUM_THREADS`；这些分别控制对应 OpenMP、MKL、OpenBLAS、Rayon 线程池，未设置时沿用各库默认。先测每进程单线程，再评估内层并行，避免外层 worker 数乘以内层线程数。
 - 监测 cgroup 的 `anon`、`file`、`inactive_file`、OOM 事件及 swap，而不只看 `memory.current`；文件缓存占满 cgroup 不能直接解释为同等数量的不可回收进程内存。
@@ -66,6 +66,8 @@ Arrow 前缀与 band 键只减少 CPU 中间对象；dupekit、主机到 GPU 传
 ## 依赖兼容性
 
 对齐 Marin 的方法和超参数，不等于复制其整套 Python 环境。例如 Marin 的 eval 环境固定 Pandas 2.2.2，而 NeMo 使用的 Ray Data 2.57 及以上要求 Pandas ≥ 2.2.3；强行合并会导致依赖解析冲突。执行环境以当前 NeMo 的依赖约束和锁文件解析，外部 eval 提取器使用单独环境并记录版本。不要通过忽略依赖检查混装；CPU 测试也不能替代 cuDF、dupekit 和 GPU 生命周期验证。
+
+Xenna 监控依赖 Ray State API，需要 `ray[default]` 及可用的 dashboard 服务。直接 `ray.init(include_dashboard=False)` 会让 State API 查询失败；NeMo `RayClient(include_dashboard=False)` 只关闭 Prometheus/Grafana 发现，不等于关闭 Ray dashboard。连接现有集群时核对实际服务状态。
 
 ## 完成大规模 L0 → L2 前仍需接通
 

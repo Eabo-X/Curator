@@ -200,6 +200,8 @@ L3 分两种独立 representation：**`text` 是未训练分词的 Parquet 正�
 
 `execution.backend` 选择 `xenna/ray_data` 用于普通 Stage，`executor_config` 原样传入所选 NeMo 执行器。原生 exact/LSH/CC 使用 NeMo 要求的 `RayActorPoolExecutor`；不能强行塞给普通 map executor。当前 dedup 资源采用该执行器默认配置，资源调优接口需随 Linux 适配补齐，不能伪称已支持未接线选项。
 
+当前 Xenna 未接线 `max_workers_per_stage`，项目配置拒绝这个键；贡献者应使用 Stage 的 `num_workers()/num_workers_per_node()` 与 `Resources` 资源声明。具体定义和多核限制见 [SCALING.md](SCALING.md#多核调度与存储)。
+
 `limits.max_records` 默认为 5000、允许 1–100000 条；`limits.max_input_bytes` 默认为 67108864 bytes。它们是本 recipe 当前协调器上限，不是抽样或语义删减开关；参考 Pool 也计入合流记录上限。`--resume-run-id` 只在代码、已记录的关键依赖、所有有效配置、profile、输入引用完全相同时恢复；记录包含 Ray/Xenna、PyArrow、RAPIDS/cuDF/图组件、CuPy/RMM 与 dupekit 版本或原生指纹。它不自动认证驱动和硬件的数值等价，改变这些条件仍需运行验证。改变操作需新运行。`--from-l0` 选择封存原件重新 normalize，`--from-l1` 选择固定统一记录重新 clean；两者不能同时指定。
 
 质量与 Data Mix 的模型参数、percentile、20 域、token inventory、Base checkpoint、有效预算、seed、曝光限制继续见 README 共用参考。CPT 和 from-scratch 分组验证，不能混合拟合 Predictor。所有改变正文、筛选、评分或采样行为的 profile/组件仍须完成算法对照、管线集成、配对 Proxy/CPT 与独立复验，程序可运行不等于已发布的策略。

@@ -85,6 +85,11 @@ def _validate_sections(config: dict[str, Any]) -> None:
     ):
         msg = "Execution requires the native xenna/ray_data backend and an executor_config object"
         raise ContractError(msg)
+    if execution.get("backend", "xenna") == "xenna" and "max_workers_per_stage" in execution.get(
+        "executor_config", {}
+    ):
+        msg = "Xenna does not wire max_workers_per_stage; use Stage num_workers()/num_workers_per_node() and Resources"
+        raise ContractError(msg)
     _bounds(config)
     batch_rows = execution.get("parquet_batch_rows", 1024)
     if type(batch_rows) is not int or batch_rows < 1 or type(execution.get("arrow_use_threads", False)) is not bool:
