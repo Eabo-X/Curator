@@ -22,7 +22,7 @@ from nemo_curator.stages.text.io.writer.parquet import ParquetWriter
 from nemo_curator.tasks import DocumentBatch, FileGroupTask
 
 from .contracts import ContractError
-from .dedup import MinHashParams, _check_native, canonical_source_order
+from .dedup import MinHashParams, _check_native, arrow_text_prefix, canonical_source_order, lsh_band_keys
 
 if TYPE_CHECKING:
     import cudf
@@ -40,8 +40,8 @@ class MarinMinHashProcessor:
         import cudf
         import dupekit
 
-        texts = text_series.to_arrow().to_pylist()
-        batch = pa.RecordBatch.from_pydict({"text": [text[: self.params.text_cap_chars] for text in texts]})
+        texts = arrow_text_prefix(text_series.to_arrow(), self.params.text_cap_chars)
+        batch = pa.RecordBatch.from_arrays([texts], names=["text"])
         result = dupekit.transform(
             batch,
             [
@@ -103,16 +103,15 @@ class MarinLSHActor(LSHActor):
                     num_bands=self.num_bands,
                 )
             ],
-        )["buckets"].to_pylist()
+        )["buckets"]
         from nemo_curator.stages.deduplication.fuzzy.utils import CURATOR_LSH_BUCKET_FIELD
 
         frames = []
         for band in range(*band_range):
             frame = minhash_df[[self.id_field]].copy()
-            frame[CURATOR_LSH_BUCKET_FIELD] = cudf.Series(
-                [f"b{band}_{row[band]}" for row in buckets],
-                index=frame.index,
-            )
+            keys = cudf.Series.from_arrow(lsh_band_keys(buckets, band))
+            keys.index = frame.index
+            frame[CURATOR_LSH_BUCKET_FIELD] = keys
             frames.append(frame)
         return cudf.concat(frames, ignore_index=True)
 

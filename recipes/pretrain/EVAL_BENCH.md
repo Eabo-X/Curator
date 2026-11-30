@@ -13,14 +13,25 @@
 
 `eval_bench/catalog.json` 保存目录快照；`materialization-inventory.parquet` 记录各目标的实际下载/范围/verifier 状态；每个 benchmark/revision 下保存 `records.parquet`、原始字节归档、manifest 以及 verifier 来源。下载成功先标 `downloaded_unsealed`，不生成通过验收的假记录。
 
-2026-11-30 已通过镜像取得以下两项完整公开 test 文件及对应官方 verifier 源码，镜像字节均与固定提交的官方 Git blob 哈希核对，并保存 SHA-256。当前材料清单仍是 `union_unsealed`，不能代替全量封存；后续进度以团队目录中的 inventory 为准。
+以下为 2026-11-30 最初取得的两项完整公开 test 文件与官方 verifier 的固定实例，不是实时下载数量统计；镜像字节均与固定提交的官方 Git blob 哈希核对，并保存 SHA-256。当前材料清单仍是 `union_unsealed`，不能代替全量封存；后续进度以各版本批次的 manifest、实际校验和范围状态为准。
 
 | 已下载材料 | 固定 revision | 行数与 verifier |
 | --- | --- | --- |
 | HumanEval | `b9453e8f1865df0a0057a1383767caa400acfbcf` | 164 条；原版 `human_eval/execution.py`，不是 HumanEval+ 增强测试。 |
 | GSM8K 英文 test | `3101c7d5072418e28b9008a6636bde82a006892c` | 1319 条；原版 `grade_school_math/dataset.py::is_correct`。 |
 
-这只是 379 个目标中的两项下载准备；提取范围审查、完整覆盖报告、评测 prompt/超时/依赖协议以及其余材料仍未全部验收。下载器不执行模型生成的代码，也不授予模型评测通过状态。
+这两项仅示范 379 个目标的材料登记；提取范围审查、完整覆盖报告、评测 prompt/超时/依赖协议以及其余材料仍未全部验收。下载器不执行模型生成的代码，也不授予模型评测通过状态。
+
+## 下载批次与范围检查
+
+扩展下载按 `runs/<transport_sha256>/` 保存不可变批次；`transport_sha256` 是完整传输包的 SHA-256，标识该批字节，不是已经 sealed 的 Eval Manifest。挂载别名可以不同，清单中的消费路径使用相对路径，目录必须核对为同一授权团队存储。
+
+- `source-inventory-256.parquet` 与 `source-assets/` 保存固定来源和原始资产；可能包含 Harness 初始化所需的 train/few-shot 辅助 split，**不能把全部 raw source-assets 自动加入去污索引**。
+- `lmh-manifest-256.json`、`records/` 与 `materialized-inventory-256.parquet` 记录 pinned Marin/Harness 真正选择的 split、记录数、提取版本和叶任务；这仍不自动满足项目明确要求的其他版本/完整范围。
+- `supplements-manifest.json` 与 `supplements/` 逐项区分完整来源、Micro210 子集和失败；不得把同一目标的多个引用相加当作完整覆盖。
+- `verifier-selection.parquet` 保存实际 metric/原版 TaskSpec 的来源及协议等待状态；冻结 verifier 代码不等于已经运行模型评测。
+
+256 指下载 I/O worker 上限，不是 CPU 进程数。传输、SHA-256 和行数校验完成后仍保持 `union_unsealed`；受限来源、自建 holdout、任务/长度/seed 或完整范围缺失时，继续保存具体等待原因。只有后面的封存流程和 `eval-check` 通过，才能用于 L2 去污。
 
 ## Verifier 的选择与必须记录的参数
 

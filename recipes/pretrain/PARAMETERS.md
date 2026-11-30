@@ -21,6 +21,8 @@
 
 ## 配置选择与来源差异
 
+大规模处理的粒度、资源定义和测量规则见 [SCALING.md](SCALING.md)。`execution.parquet_batch_rows` 是 normalize 每批最多交付的行数，正整数，默认 1024；它不保证字节上限或移除来源总量保护。`execution.arrow_use_threads` 控制主线文件 Reader 的 Arrow 解码线程，布尔值，默认 false，避免外层文件 worker 与内层解码线程相乘。`scale-plan --footer-workers` 是只读规划的并发 footer 读取数，1–32，默认 4。`scale-plan --file-details` 是每来源按路径保留的文件明细数，0–1000，默认 32；只截断展示，全量汇总继续覆盖所有文件。footer 待处理队列最多为并发数的两倍。这些是工程参数，不替换 Marin 语义参数。
+
 | 参数 | 定义、取值与使用规则 |
 | --- | --- |
 | `processing_profiles` | profile 文件路径；运行配置中为 `null` 时使用本 recipe 随代码发布的文件。复制工作配置到仓库外后，不需要复制默认 profile。要实验新策略时复制并填写新文件的绝对路径。 |

@@ -21,7 +21,7 @@ RECIPE_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY = RECIPE_DIR.parents[1]
 MAX_BOUNDED_RECORDS = 100_000
 SECTION_KEYS = {
-    "execution": {"backend", "executor_config"},
+    "execution": {"backend", "executor_config", "parquet_batch_rows", "arrow_use_threads"},
     "limits": {"max_records", "max_input_bytes"},
     "dedup": {"reference_commit", "max_whitespace_run_chars", "minhash", "verification", "reference_pool_artifact_id"},
     "quality": {
@@ -86,6 +86,10 @@ def _validate_sections(config: dict[str, Any]) -> None:
         msg = "Execution requires the native xenna/ray_data backend and an executor_config object"
         raise ContractError(msg)
     _bounds(config)
+    batch_rows = execution.get("parquet_batch_rows", 1024)
+    if type(batch_rows) is not int or batch_rows < 1 or type(execution.get("arrow_use_threads", False)) is not bool:
+        msg = "execution.parquet_batch_rows must be positive and arrow_use_threads must be a boolean"
+        raise ContractError(msg)
     _validate_extensions(config.get("extensions", {}))
 
 
