@@ -66,6 +66,18 @@ def _partition_ids(path: Path, allowed_levels: frozenset[str] = frozenset({"L1"}
     return set(ids)
 
 
+def _ready_metadata(metadata: dict) -> None:
+    validate_level_metadata(metadata)
+    if metadata.get("selection_status") == "pending" or metadata.get("normalization_order_status") == "pending":
+        msg = "Fixed L1/Pool inputs cannot be an unselected or unordered working snapshot; use the final clean/normalize result"
+        raise ContractError(msg)
+    from .boundaries import PUBLICATION_SCHEMA_VERSION
+
+    if metadata.get("publication_schema_version") != PUBLICATION_SCHEMA_VERSION:
+        msg = "Fixed L1/L2 inputs must have passed the current publication gates; preserve and reprocess legacy artifacts"
+        raise ContractError(msg)
+
+
 def resolve_l1_inputs(
     store: ArtifactStore,
     artifact_ids: list[str],
@@ -83,13 +95,7 @@ def resolve_l1_inputs(
     for artifact_id in artifact_ids:
         ref = store.resolve(artifact_id)
         manifest = store.verify(ref)
-        validate_level_metadata(manifest["metadata"])
-        if manifest["metadata"]["level"] == "L2":
-            from .boundaries import PUBLICATION_SCHEMA_VERSION
-
-            if manifest["metadata"].get("publication_schema_version") != PUBLICATION_SCHEMA_VERSION:
-                msg = "A reference L2 must have passed the current publication gates; preserve and reprocess legacy artifacts"
-                raise ContractError(msg)
+        _ready_metadata(manifest["metadata"])
         paths = sorted((store.root / ref.relative_path / "data").glob("*.parquet"))
         if manifest["metadata"].get("level") not in allowed_levels or not paths:
             msg = f"Use a sealed normalized L1 under schema {LEVEL_SCHEMA_VERSION}, not L0 raw files or a later level"

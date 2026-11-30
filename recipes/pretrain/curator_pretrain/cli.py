@@ -20,6 +20,19 @@ from .validation import CHECKS, main_pipeline_plan, validation_plan
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="curator-pretrain")
     commands = parser.add_subparsers(dest="command", required=True)
+    precheck = commands.add_parser(
+        "preflight",
+        help="Check actual input files, schema, limits, policies and runtime requirements without launching jobs",
+    )
+    precheck.add_argument("--config", type=Path, required=True)
+    precheck.add_argument("--until", choices=["ingest", "normalize", "clean", "dedup", "decontam"], default="clean")
+    precheck.add_argument("--from-l0", action="append", default=[])
+    precheck.add_argument("--from-l1", action="append", default=[])
+    precheck.add_argument(
+        "--static-only",
+        action="store_true",
+        help="Inspect files and config without requiring a Linux/CUDA runtime; does not grant run readiness",
+    )
     plan = commands.add_parser("plan", help="Describe implementation and evaluation gates without running models")
     plan.add_argument("--config", type=Path, required=True)
     plan.add_argument(
@@ -124,8 +137,22 @@ def _pipeline_command(args: argparse.Namespace) -> dict:
     ).run(args.until)
 
 
+def _preflight_command(args: argparse.Namespace) -> dict:
+    from .preflight import preflight
+
+    config = load_config(args.config, check_files=not (args.from_l0 or args.from_l1), require_sources=not args.from_l1)
+    return preflight(
+        config,
+        until=args.until,
+        raw_artifacts=args.from_l0,
+        input_artifacts=args.from_l1,
+        static_only=args.static_only,
+    )
+
+
 def _command(args: argparse.Namespace) -> dict:
     readers = {
+        "preflight": lambda: _preflight_command(args),
         "eval-catalog": lambda: catalog_status(args.catalog),
         "eval-template": lambda: _write_eval_template(args),
         "eval-check": lambda: _eval_check(args),
@@ -143,7 +170,10 @@ def _command(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        print(json.dumps(_command(args), ensure_ascii=False, indent=2))
+        result = _command(args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "preflight" and result["errors"]:
+            return 2
     except (ValueError, FileNotFoundError, KeyError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

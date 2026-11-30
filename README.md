@@ -15,6 +15,10 @@
 
 基于 **NeMo Curator + Marin + CLIMB** 的四阶段主流程：**接入 → 清洗、去重与去污 → 质量评分与域构建 → Data Mix**。
 
+### 👉 第一次贡献 L0：[先看操作、规则与陷阱这一页 →](recipes/pretrain/START_HERE.md)
+
+默认清洗是 Marin 空白处理和非空选择；长度、重复率、字符/数字比例等 NeMo 规则需要显式配置。先运行 `preflight` 核对真实文件、字段、容量、有效政策和环境要求，再运行主线。当前入口有格式与规模边界，完整要求见上面的快速指南。
+
 | 我想做什么 | 从这里开始 |
 | --- | --- |
 | **从 L0 开始贡献数据与派生结果**：接入、normalize、清洗、去重去污和后续操作 | [进入「数据与派生结果」贡献路线 →](recipes/pretrain/README.md#data-contributors) |

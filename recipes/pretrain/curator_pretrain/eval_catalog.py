@@ -14,11 +14,44 @@ import pyarrow.parquet as pq
 from .contracts import MARIN_COMMIT, ContractError, EvalPendingError, digest, file_sha256
 
 DEFAULT_CATALOG = Path(__file__).resolve().parents[1] / "configs" / "decontamination-union-catalog.json"
+EVAL_MANIFEST_VERSION = "2.1"
+ACCEPTANCE_POLICY = "marin_required_and_best_effort_v1"
+
+
+def target_requirements(catalog: dict[str, Any]) -> dict[str, str]:
+    references: dict[str, list[dict[str, Any]]] = {}
+    for reference in catalog.get("marin_reference_inventory", []):
+        references.setdefault(reference["union_target_id"], []).append(reference)
+    return {
+        target["id"]: "required"
+        if target.get("requested_by_project")
+        or not references.get(target["id"])
+        or any(reference.get("marin_required") is not False for reference in references[target["id"]])
+        else "best_effort"
+        for target in catalog["union_targets"]
+    }
+
+
+def target_scope(catalog: dict[str, Any], target: dict[str, Any]) -> str | list[dict[str, str]] | list[str]:
+    if target.get("requested_by_project"):
+        return target.get("requested_scope") or target["scope"]
+    related = [
+        reference
+        for reference in catalog.get("marin_reference_inventory", [])
+        if reference["union_target_id"] == target["id"]
+    ]
+    required = [reference for reference in related if reference.get("marin_required") is not False]
+    return [
+        {"reference_id": reference["reference_id"], "scope": reference["scope"]} for reference in required or related
+    ] or target["scope"]
 
 
 def load_catalog(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
     path = path.resolve(strict=True)
     catalog = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(catalog, dict):
+        msg = "An evaluation catalog must be an object"
+        raise ContractError(msg)
     _validate_catalog(catalog)
     return {**catalog, "catalog_sha256": file_sha256(path)}
 
@@ -28,6 +61,7 @@ def _validate_catalog(catalog: dict[str, Any]) -> None:
         catalog.get("schema_version") != "1.0"
         or catalog.get("kind") != "decontamination_union_catalog"
         or catalog.get("marin_commit") != MARIN_COMMIT
+        or catalog.get("acceptance_policy") != ACCEPTANCE_POLICY
     ):
         msg = "Unsupported evaluation union catalog or Marin revision"
         raise ContractError(msg)
@@ -45,18 +79,37 @@ def _validate_catalog(catalog: dict[str, Any]) -> None:
         supplied = by_id.get(required["id"], {})
         if required.get("required_in_union") and (
             not supplied.get("required_in_union")
-            or any(supplied.get(key) != required.get(key) for key in ("requested_scope", "scope"))
+            or any(
+                supplied.get(key) != required.get(key) for key in ("requested_scope", "scope", "requested_by_project")
+            )
         ):
             msg = "A custom catalog may extend the requested union, but cannot drop a required target or narrow its scope"
             raise ContractError(msg)
+    _validate_references(catalog.get("marin_reference_inventory", []), baseline["marin_reference_inventory"])
+
+
+def _validate_references(references: object, baseline: list[dict[str, Any]]) -> None:
+    if not isinstance(references, list) or any(not isinstance(item, dict) for item in references):
+        msg = "Marin reference inventory must be a list of objects"
+        raise ContractError(msg)
+    reference_map = {item.get("reference_id"): item for item in references}
+    if len(reference_map) != len(references) or any(
+        reference_map.get(item["reference_id"]) != item for item in baseline
+    ):
+        msg = "A custom catalog cannot remove or rewrite pinned Marin reference requirements to weaken acceptance"
+        raise ContractError(msg)
 
 
 def catalog_status(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
     catalog = load_catalog(path)
+    requirements = target_requirements(catalog)
     return {
         "status": "eval_pending",
         "catalog_sha256": catalog["catalog_sha256"],
-        "required_targets": sum(item.get("required_in_union", False) for item in catalog["union_targets"]),
+        "union_targets": len(catalog["union_targets"]),
+        "required_targets": sum(value == "required" for value in requirements.values()),
+        "best_effort_targets": sum(value == "best_effort" for value in requirements.values()),
+        "acceptance_policy": ACCEPTANCE_POLICY,
         "project_requirements": catalog["statistics"]["project_requirements"],
         "catalog_is_materialized_eval": False,
         "promotion_allowed": False,
@@ -66,8 +119,9 @@ def catalog_status(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
 
 def manifest_template(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
     catalog = load_catalog(path)
+    requirements = target_requirements(catalog)
     return {
-        "schema_version": "2.0",
+        "schema_version": EVAL_MANIFEST_VERSION,
         "kind": "decontamination_eval_manifest",
         "status": "draft_unmaterialized",
         "eval_suite_id": None,
@@ -78,8 +132,10 @@ def manifest_template(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
                 "target_id": item["id"],
                 "name": item["name"],
                 "scope_sha256": digest(item),
-                "required_scope": item.get("requested_scope") or item.get("scope"),
+                "requirement": requirements[item["id"]],
+                "required_scope": target_scope(catalog, item),
                 "coverage": "pending",
+                "failure_reason": None,
                 "expected_records": None,
                 "scope_details": {},
                 "coverage_report": {"path": None, "sha256": None},
@@ -92,6 +148,9 @@ def manifest_template(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
 
 
 def _inside(root: Path, entry: dict[str, Any]) -> Path:
+    if not isinstance(entry, dict):
+        msg = "An eval file or coverage report reference must be an object"
+        raise ContractError(msg)
     name = entry.get("path")
     if not isinstance(name, str) or not name:
         msg = "Materialized evaluation inputs need a relative path"
@@ -111,39 +170,56 @@ def _count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _validated_targets(manifest: dict[str, Any], required: dict[str, Any], root: Path) -> dict[str, Any]:
+def _validate_target(
+    target: dict[str, Any], definition: dict[str, Any], requirement: str, scope: object, root: Path
+) -> None:
+    identity = definition["id"]
+    unavailable = requirement == "best_effort" and target.get("coverage") == "unavailable_best_effort"
+    count = target.get("expected_records")
+    valid_count = type(count) is int and count == 0 if unavailable else _count(count)
+    if (
+        target.get("scope_sha256") != digest(definition)
+        or target.get("required_scope") != scope
+        or target.get("requirement") != requirement
+        or not valid_count
+        or (not unavailable and target.get("coverage") != "complete")
+        or not isinstance(target.get("scope_details"), dict)
+        or not target["scope_details"]
+        or (unavailable and not (isinstance(target.get("failure_reason"), str) and target["failure_reason"].strip()))
+    ):
+        msg = f"Eval scope/count/requirement mismatch; only declared best-effort failures may remain unavailable: {identity}"
+        raise ContractError(msg)
+    report_path = _inside(root, target.get("coverage_report", {}))
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected = {
+        "target_id": identity,
+        "scope_sha256": target["scope_sha256"],
+        "expected_records": count,
+        "scope_details_sha256": digest(target["scope_details"]),
+        "status": "unavailable_best_effort" if unavailable else "scope_reviewed",
+    }
+    if unavailable:
+        expected["failure_reason"] = target["failure_reason"]
+    if any(report.get(key) != value for key, value in expected.items()):
+        msg = "Coverage report must attest the same target, scope, inventory or actual best-effort failure"
+        raise ContractError(msg)
+
+
+def _validated_targets(manifest: dict[str, Any], catalog: dict[str, Any], root: Path) -> dict[str, Any]:
+    required = {item["id"]: item for item in catalog["union_targets"] if item.get("required_in_union", False)}
+    requirements = target_requirements(catalog)
     targets = manifest.get("targets", [])
     if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
         msg = "Evaluation target coverage must be an explicit list"
         raise ContractError(msg)
     by_id = {item.get("target_id"): item for item in targets}
     if len(by_id) != len(targets) or set(by_id) != set(required):
-        msg = "Sealed evaluation coverage must include every union target exactly once; no best-effort skips"
+        msg = "Sealed evaluation coverage must account for every union target exactly once"
         raise ContractError(msg)
     for identity, target in by_id.items():
-        if (
-            target.get("scope_sha256") != digest(required[identity])
-            or target.get("coverage") != "complete"
-            or not _count(target.get("expected_records"))
-            or not isinstance(target.get("scope_details"), dict)
-            or not target["scope_details"]
-        ):
-            msg = f"Full scope, positive expected count and task/split/length/seed details are required: {identity}"
-            raise ContractError(msg)
-        report_path = _inside(root, target.get("coverage_report", {}))
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        if any(
-            report.get(key) != expected
-            for key, expected in {
-                "target_id": identity,
-                "scope_sha256": target["scope_sha256"],
-                "expected_records": target["expected_records"],
-                "scope_details_sha256": digest(target["scope_details"]),
-                "status": "scope_reviewed",
-            }.items()
-        ):
-            msg = "Coverage report must attest the same target, full scope and expected inventory"
-            raise ContractError(msg)
+        _validate_target(
+            target, required[identity], requirements[identity], target_scope(catalog, required[identity]), root
+        )
     return by_id
 
 
@@ -202,7 +278,7 @@ def check_eval_manifest(manifest_path: str | None, catalog_path: Path = DEFAULT_
     catalog = load_catalog(catalog_path)
     required = {item["id"]: item for item in catalog["union_targets"] if item.get("required_in_union", False)}
     if (
-        manifest.get("schema_version") != "2.0"
+        manifest.get("schema_version") != EVAL_MANIFEST_VERSION
         or manifest.get("kind") != "decontamination_eval_manifest"
         or not manifest.get("eval_suite_id")
         or not manifest.get("revision")
@@ -210,7 +286,7 @@ def check_eval_manifest(manifest_path: str | None, catalog_path: Path = DEFAULT_
     ):
         msg = "A sealed eval manifest must pin this union catalog, suite and revision"
         raise ContractError(msg)
-    by_id = _validated_targets(manifest, required, path.parent)
+    by_id = _validated_targets(manifest, catalog, path.parent)
     files = manifest.get("files", [])
     if not isinstance(files, list) or not files:
         msg = "A sealed evaluation union requires actual Parquet files"
@@ -249,7 +325,7 @@ def verify_frozen_eval(evaluation: object, proof_root: Path, frozen_files: dict[
     _validate_catalog(catalog)
     if (
         manifest.get("status") != "sealed"
-        or manifest.get("schema_version") != "2.0"
+        or manifest.get("schema_version") != EVAL_MANIFEST_VERSION
         or manifest.get("kind") != "decontamination_eval_manifest"
         or not manifest.get("eval_suite_id")
         or not manifest.get("revision")
@@ -266,7 +342,7 @@ def verify_frozen_eval(evaluation: object, proof_root: Path, frozen_files: dict[
     for entry in local["files"]:
         entry["path"] = f"eval-index/sealed-inputs/{entry['sha256']}.parquet"
     required = {item["id"]: item for item in catalog["union_targets"] if item.get("required_in_union", False)}
-    by_id = _validated_targets(local, required, proof_root)
+    by_id = _validated_targets(local, catalog, proof_root)
     counts = dict.fromkeys(required, 0)
     seen_files: set[tuple[str, str]] = set()
     seen_records: dict[str, set[str]] = {identity: set() for identity in required}

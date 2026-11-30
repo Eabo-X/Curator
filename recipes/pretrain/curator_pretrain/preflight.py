@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Inspect real inputs and declared requirements without launching Ray or models."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import importlib.util
+import os
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+
+from .artifacts import ArtifactStore
+from .config import RECIPE_DIR, REPOSITORY, _bounds, validate_main_sources
+from .contracts import ContractError, require_eval
+from .extensions import component_catalog
+from .inputs import resolve_l0_inputs, resolve_l1_inputs
+from .profiles import source_profile
+from .source_adapter import require_normalization_partition
+
+STOPS = ("ingest", "normalize", "clean", "dedup", "decontam")
+
+
+def _versions(required_gpu: bool, fuzzy: bool) -> list[str]:
+    from packaging.requirements import Requirement
+
+    project = tomllib.loads((REPOSITORY / "pyproject.toml").read_text())["project"]
+    recipe = tomllib.loads((RECIPE_DIR / "pyproject.toml").read_text())["project"]
+    names = {"ray", "cosmos-xenna", "pyarrow", "numpy", "pandas", "pydantic", "xxhash"}
+    if required_gpu:
+        names.update({"cudf-cu12", "rapidsmpf-cu12"})
+    if fuzzy:
+        names.add("pylibcugraph-cu12")
+    requirements = [
+        Requirement(text)
+        for text in [
+            *project["dependencies"],
+            *recipe["dependencies"],
+            *project["optional-dependencies"]["deduplication_cuda12"],
+        ]
+    ]
+    expected = {requirement.name: requirement.specifier for requirement in requirements if requirement.name in names}
+    problems = []
+    for name, requirement in expected.items():
+        try:
+            version = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            problems.append(f"Required distribution/version metadata missing: {name}{requirement}")
+        else:
+            if version not in requirement:
+                problems.append(f"Incompatible {name}={version}; this fork requires {requirement}")
+    return problems
+
+
+def _runtime(required_gpu: bool, fuzzy: bool, selected_rules: list[dict[str, Any]]) -> list[str]:
+    problems = []
+    if sys.platform != "linux":
+        problems.append(
+            "Formal NeMo execution requires Linux; --static-only checks files/configuration on this platform"
+        )
+    packages = ["ray", "cosmos_xenna", "pandas", "pyarrow", "loguru"]
+    if required_gpu:
+        packages.extend(["cudf", "cupy"])
+    if fuzzy:
+        packages.extend(["pylibcugraph", "dupekit"])
+    if sys.version_info[:2] not in {(3, 12), (3, 13)}:
+        problems.append("The project recipe requires Python 3.12 or 3.13")
+    native = importlib.util.find_spec("nemo_curator")
+    if native is None or not native.origin or Path(native.origin).resolve().parent != REPOSITORY / "nemo_curator":
+        problems.append("NeMo and the recipe must resolve to the same fork checkout")
+    language_modules = {"zh": "jieba", "ja": "MeCab"}
+    packages.extend(
+        language_modules[rule["parameters"]["lang"]]
+        for rule in selected_rules
+        if rule["name"] == "word_count" and rule["parameters"]["lang"] in language_modules
+    )
+    for name in sorted(set(packages)):
+        if importlib.util.find_spec(name) is None:
+            problems.append(f"Required runtime module is missing: {name}")
+    return [*problems, *_versions(required_gpu, fuzzy)]
+
+
+def _store(config: dict[str, Any]) -> ArtifactStore:
+    root = Path(config["tracking_root"])
+    if not root.is_dir():
+        msg = "Fixed input artifacts require their existing tracking_root"
+        raise ContractError(msg)
+    return ArtifactStore(root)
+
+
+def _input_specs(
+    config: dict[str, Any], raw: list[str], fixed: list[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if raw and fixed:
+        msg = "Select fixed L0 or L1 inputs, not both"
+        raise ContractError(msg)
+    sources = {source["source_id"]: source for source in config["sources"]}
+    if fixed:
+        store = _store(config)
+        records, size = _bounds(config)
+        refs = resolve_l1_inputs(store, fixed, maximum_records=records, maximum_input_bytes=size)
+        return [], [
+            {
+                "artifact_id": ref.artifact_id,
+                "rows": store.verify(ref)["counts"]["data"],
+                "files": [str(path) for path in sorted((store.root / ref.relative_path / "data").glob("*.parquet"))],
+            }
+            for ref in refs
+        ]
+    if raw:
+        store = _store(config)
+        refs = resolve_l0_inputs(store, raw, set(sources))
+        specs = []
+        for ref in refs:
+            metadata = store.verify(ref)["metadata"]
+            specs.append(
+                {
+                    **sources[metadata["source_id"]],
+                    "files": [
+                        str(store.root / ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}")
+                        for entry in metadata["files"]
+                    ],
+                }
+            )
+        return specs, []
+    validate_main_sources(config)
+    return list(sources.values()), []
+
+
+def _inspect_source(source: dict[str, Any], until: str) -> tuple[dict[str, Any], list[str]]:
+    files, warnings, rows = [], [], 0
+    for name in source["files"]:
+        path = Path(name).resolve(strict=True)
+        if path.is_relative_to(REPOSITORY):
+            msg = "Contributor data must stay outside the source repository"
+            raise ContractError(msg)
+        parquet = pq.ParquetFile(path)
+        text_field = source.get("text_field", "text")
+        if until != "ingest" and text_field not in parquet.schema_arrow.names:
+            msg = f"Missing text_field={text_field!r} in {path}; a mapping typo must not silently reject every row"
+            raise ContractError(msg)
+        if source.get("id_field", "id") not in parquet.schema_arrow.names:
+            warnings.append(f"{path.name}: source ID column absent; raw location remains the business identity")
+        rows += parquet.metadata.num_rows
+        files.append(
+            {
+                "path": str(path),
+                "rows": parquet.metadata.num_rows,
+                "bytes": path.stat().st_size,
+                "text_type": str(parquet.schema_arrow.field(text_field).type)
+                if text_field in parquet.schema_arrow.names
+                else None,
+            }
+        )
+    return {
+        "source_id": source["source_id"],
+        "rows": rows,
+        "files": files,
+        "language": source.get("language"),
+        "data_types": source.get("data_types", ["other"]),
+    }, warnings
+
+
+def _storage(root: Path) -> None:
+    if root.is_relative_to(REPOSITORY):
+        msg = "tracking_root must stay outside the source repository"
+        raise ContractError(msg)
+    parent = root
+    while not parent.exists():
+        parent = parent.parent
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        msg = f"tracking_root has no writable existing parent: {parent}"
+        raise ContractError(msg)
+
+
+def _normalization_limits(item: dict[str, Any], profile: dict[str, Any], until: str, maximum: int) -> list[str]:
+    if until == "ingest":
+        return []
+    require_normalization_partition(
+        sum(entry["bytes"] for entry in item["files"]), profile["policy"]["normalize"]["target_partition_bytes"]
+    )
+    return (
+        [
+            f"{item['source_id']}: {item['rows']} rows exceed the per-source coordinator limit {maximum}; splitting files alone does not remove this source-total bound"
+        ]
+        if item["rows"] > maximum
+        else []
+    )
+
+
+def _reference(config: dict[str, Any], until: str, catalog: dict[str, Any]) -> dict[str, Any] | None:
+    if until not in {"dedup", "decontam"}:
+        return None
+    identity = config.get("dedup", {}).get("reference_pool_artifact_id")
+    if not identity:
+        msg = "This boundary requires an explicit original reference Pool artifact"
+        raise ContractError(msg)
+    if catalog["selected"].get("dedup") or (until == "decontam" and catalog["selected"].get("decontamination")):
+        msg = "A selected dedup/decontamination replacement is registration-only and has no execution wiring"
+        raise ContractError(msg)
+    store = _store(config)
+    maximum, maximum_bytes = _bounds(config)
+    ref = resolve_l1_inputs(
+        store,
+        [identity],
+        maximum_records=maximum,
+        maximum_input_bytes=maximum_bytes,
+        allowed_levels=frozenset({"L1", "L2"}),
+    )[0]
+    return {
+        "role": "reference_pool",
+        "artifact_id": identity,
+        "rows": store.verify(ref)["counts"]["data"],
+        "files": [str(path) for path in (store.root / ref.relative_path / "data").glob("*.parquet")],
+    }
+
+
+def _rule_selection(catalog: dict[str, Any]) -> list[dict[str, Any]]:
+    from .rules import resolve_rules
+
+    selected = catalog["selected"].get("rules", [])
+    return (
+        resolve_rules(selected[0]["parameters"]) if selected and selected[0]["name"] == "nemo_heuristic_rules" else []
+    )
+
+
+def _check_limits(inspected: list[dict[str, Any]], maximum: int, maximum_bytes: int) -> tuple[list[str], list[str]]:
+    errors, warnings = [], []
+    size = sum(
+        entry["bytes"] if isinstance(entry, dict) else Path(entry).stat().st_size
+        for item in inspected
+        for entry in item["files"]
+    )
+    if size > maximum_bytes:
+        errors.append(f"Combined input bytes {size} exceed max_input_bytes={maximum_bytes}")
+    if sum(item["rows"] for item in inspected) > maximum:
+        warnings.append(
+            "Combined input row upper bound exceeds max_records; publication requires the actual post-clean/normalize merged output to fit"
+        )
+    return errors, warnings
+
+
+def preflight(
+    config: dict[str, Any],
+    *,
+    until: str = "clean",
+    raw_artifacts: list[str] | None = None,
+    input_artifacts: list[str] | None = None,
+    static_only: bool = False,
+) -> dict[str, Any]:
+    if until not in STOPS:
+        msg = "Unknown preflight stopping boundary"
+        raise ContractError(msg)
+    errors, warnings, inspected, profiles, rules = [], [], [], {}, []
+    rule_policy = None
+    fixed = input_artifacts or []
+    raw = raw_artifacts or []
+    maximum, maximum_bytes = _bounds(config)
+    required_gpu = until in {"dedup", "decontam"}
+    try:
+        _storage(Path(config["tracking_root"]).resolve())
+        catalog = component_catalog(config, RECIPE_DIR)
+        rule_policy = next(iter(catalog["selected"].get("rules", [])), None)
+        rules = _rule_selection(catalog)
+        if fixed and until == "ingest":
+            msg = "Fixed L1 is already normalized; use normalize or clean rather than ingest"
+            raise ContractError(msg)
+        sources, existing = _input_specs(config, raw, fixed)
+        inspected.extend(existing)
+        for source in sources:
+            profile = source_profile(config, source["source_id"])
+            profiles[source["source_id"]] = profile
+            required_gpu |= until != "ingest" and profile["policy"]["normalize"]["dedup_mode"] == "exact"
+            item, notes = _inspect_source(source, until)
+            inspected.append(item)
+            warnings.extend(notes)
+            errors.extend(_normalization_limits(item, profile, until, maximum))
+        reference = _reference(config, until, catalog)
+        if reference is not None:
+            inspected.append(reference)
+        if until == "decontam":
+            require_eval(config.get("eval_manifest"), catalog_path=config.get("eval_catalog"))
+        limit_errors, limit_warnings = _check_limits(inspected, maximum, maximum_bytes)
+        errors.extend(limit_errors)
+        warnings.extend(limit_warnings)
+    except (ValueError, OSError, KeyError) as exc:
+        errors.append(str(exc))
+    if not static_only:
+        errors.extend(_runtime(required_gpu, until in {"dedup", "decontam"}, rules))
+    if rule_policy is None:
+        warnings.append(
+            "No native heuristic rule policy selected: default cleaning is whitespace compaction and nonempty-text selection only"
+        )
+    warnings.append(
+        "This preflight does not execute Ray, test a GPU, inspect every payload value, or certify NFS atomic publication"
+    )
+    return {
+        "status": "blocked" if errors else "static_checks_passed",
+        "can_start_formal_run": not errors and not static_only,
+        "until": until,
+        "output_level": "L0" if until == "ingest" else "L2" if until == "decontam" else "L1",
+        "runtime_checked": not static_only,
+        "requires_gpu": required_gpu,
+        "inputs": inspected,
+        "effective_processing_profiles": profiles,
+        "effective_rule_filters": rules,
+        "selected_rule_policy": rule_policy,
+        "eval_required": until == "decontam",
+        "errors": errors,
+        "warnings": warnings,
+        "training_admission_allowed": False,
+    }

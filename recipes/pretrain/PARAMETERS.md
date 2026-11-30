@@ -8,11 +8,11 @@
 
 | 范围 | 核对结果 | 使用边界 |
 | --- | --- | --- |
-| Normalize | 128 字符空白段、UTF-8 replacement/str、XXH3-128、源内 exact 对齐 | source Adapter 仍是 NeMo 的薄适配；源内 exact 的实际 GPU 集成待验证。 |
+| Normalize | 128 字符空白段、UTF-8 replacement/str、XXH3-128、源内 exact 对齐 | source Adapter 仍是 NeMo 的薄适配；源内 exact 的实际 GPU 集成待验证；有界结果按内容 ID 排序为单片，需多片时停止。 |
 | Fuzzy 候选 | 字符 5-gram、286 分量、26 band、seed 42、原文前缀 500000 字符对齐 | 使用 pinned dupekit CleanText/签名/band 哈希，不能以 NeMo 默认 MinHash 直接替代。 |
 | 最终核验 | word 3-gram、containment 0.75、256 小簇界、32 探针、512 posting、32 候选，文档/簇字符界对齐 | 不同字符/词/token 单位不可混用；生产拆分/分批尚未完整迁入。 |
 | 去污特征与阈值 | n=13、stride=0、双换行段、overlap=0.5、普通 min hits=2、短 exact min words=3，对齐 pinned 内核 | 包括单特征/短记录 fallback；不保证语义改写或大小写变体都召回。 |
-| Bloom 与 DF 数值 | capacity=50000000、FPR=1e-9；源内样本5000、比例0.005、min DF5；跨源每源样本1000000、min DF50、至少3源，对齐 | **DF 样本次序仍未逐样本对齐**：本项目按内容 ID/业务 ID 固定，Marin 从 normalized shard/row 顺序取样。此处仍是待完成的对齐工作；具体 drop set 和处理结果须对照后验收，不能视为已完全等价。 |
+| Bloom 与 DF 数值 | capacity=50000000、FPR=1e-9；源内样本5000、比例0.005、min DF5；跨源每源样本1000000、min DF50、至少3源，对齐 | 按 Marin 的固定 normalized 分片文件顺序、片内行序读取前缀，不再按内容 ID 重新排序。对同一冻结分片比较实际样本 ID、DF 与 drop set；NeMo 与 Zephyr 的物理分片不同仍可能改变样本，不能声称跨布局逐字节等价。 |
 | 生产大簇 | 只复用了边界与核验内核，完整调度未迁入 | 上游采样 `stride=256`（每 256 行取样）、物化 `output_shards=8192`（输出分片数）、`groups_per_shard=8`（每片组数）、`split_ngram_size=5`（拆分签名字符长度）、`split_subdivisions=16`（细分数）目前**不是本项目已接线的可调参数**；触边报错。 |
 | 语义域聚类 | 方法采用 Marin spherical K-means/余弦 average-linkage；配置细簇5000 | 最终20域是项目要求；参考默认视图40域，不能说域数与 Marin 相同。聚类执行器尚待迁入。 |
 | Quality / Mix | 按项目选择 Nemotron-CC 或 CLIMB、percentile、CLIMB steps5–8 | 不要求匹配 Marin 质量或配比 recipe；模型和训练执行器待接，不把配置视为实验结果。 |
@@ -38,7 +38,7 @@
 | `sources[].revision / files` | 来源可核实版本和实际输入分片列表。文件按内容 SHA-256 封存为 L0；不存在的版本不编造，填 `null` 并说明。 |
 | `sources[].language / data_types / upstream_level` | 语种、实际内容类型列表和外部自报层级。它们不授予本地 L0–L4；完整定义及例子见 README 的标签表。 |
 
-内置 `marin_default@1` 保留普通元数据并做源内 exact；`marin_bare@1` 只去掉正文视图中的异构附加字段，保留项目追踪列与原始 payload；`marin_no_local_exact@1` 明确关闭 normalize 中的源内 exact，后续全局 exact 仍执行；`marin_keep_fuzzy@1` 保留被标记的 fuzzy 记录，但仍执行检测、exact 和 eval 去污。
+内置 `marin_default@2` 保留普通元数据并做源内 exact；`marin_bare@2` 只去掉正文视图中的异构附加字段，保留项目追踪列与原始 payload；`marin_no_local_exact@2` 明确关闭 normalize 中的源内 exact，后续全局 exact 仍执行；`marin_keep_fuzzy@2` 保留被标记的 fuzzy 记录，但仍执行检测、exact 和 eval 去污。
 
 Marin 参考中的 16 个 fuzzy 保留来源绑定在 JSON 的 `source_bindings` 中。新增来源通常填写来源配置即可；新增例外要提交新 profile、原因与验证，不在 `dedup.py` 增加来源常量或 `if filename` 分支。异构 schema、页面拼接、专门文本提取属于不同问题：`bare` 不能代替缺失的来源 Adapter。
 
@@ -46,15 +46,48 @@ Marin 参考中的 16 个 fuzzy 保留来源绑定在 JSON 的 `source_bindings`
 
 旧的 `dedup.minhash`、`dedup.verification`、`dedup.max_whitespace_run_chars` 兼容配置若保留，必须与默认 profile 完全一致，否则报错。新工作配置优先删除这些重复值，只保留 `dedup.reference_commit` 与 `dedup.reference_pool_artifact_id`。
 
+## 可选 rule-based 过滤：原生 NeMo 规则
+
+默认 `extensions.rules=null`，只执行原有的空白处理/非空选择。选择 `nemo_heuristic_rules@1` 后，在 Cleaner 与全部 `after_clean` 改写之后，复用 NeMo 的原生 `score_document/keep_document`，通过 `Score/Modify` 留下逐条统计和判定，最后由主线 `Filter` 统一保存保留/排除结果。它是显式的新清洗政策，不属于 Marin 默认参数，需完成清洗方法验证。
+
+| 配置字段 | 定义、默认与使用规则 |
+| --- | --- |
+| `extensions.rules` | 单个组件选择或 `null`；默认不启用额外规则。选择对象 `name=nemo_heuristic_rules, version=1`。 |
+| `parameters.filters` | 非空有序规则列表，选择该组件时必填；所有实际适用规则都通过且正文非空才保留，不做短路，完整保存其他规则证据。 |
+| `filters[].name` | 下表列出的原生过滤器名称；未知值报错，不自动忽略。 |
+| `filters[].id` | 本规则在政策内的唯一身份，默认等于 `name`；同类规则用于多语种时显式区分 ID。身份不是文件路径。 |
+| `filters[].parameters` | 对下表原生默认值的覆盖，默认 `{}`；未知键、布尔数值、非有限/越界阈值拒绝。有效默认值随操作记录。 |
+| `filters[].apply_to.languages` | 非空、无重复语种列表；记录语种匹配其中一项才应用。省略表示不限制，未知语种不匹配显式列表。 |
+| `filters[].apply_to.data_types` | 非空内容类型列表，使用 LAYERS 中枚举；至少一个类型相交才应用。两类 apply_to 条件同时存在时取 AND，列表内部取 OR。 |
+
+| `name` → NeMo 实现 | 原生参数、默认、定义与接受方向 | 调整影响及陷阱 |
+| --- | --- | --- |
+| `word_count` → `WordCountFilter` | `min_words=50`、`max_words=100000`：含端点词数区间，非负整数且 max≥min；`lang=en` 为 splitter 身份。en 等按空白，zh 使用 Jieba、ja 使用 MeCab。 | 不是字符数或 Qwen BPE 数；规则语种范围须与 splitter 一致。短问答、代码、长文不能全套用网页阈值；多语种用独立规则 ID。 |
+| `non_alphanumeric` → `NonAlphaNumericFilter` | `max_non_alpha_numeric_to_text_ratio=0.25`：原生排除字符数/总字符数的上限，范围 `[0,1]`，接受 `score≤threshold`。允许字符是 ASCII `a-zA-Z0-9` 加换行与 `?!,.`。 | 并非 Unicode isalnum；空格也在分母和排除数中。当前要求显式 `apply_to.languages=["en"]`，防止中文被当作坏字符。阈值越低越严格。 |
+| `number_ratio` → `NumbersFilter` | `max_number_to_text_ratio=0.15`：原生数字字符数/全部字符数上限，`[0,1]`，接受 `score≤threshold`。 | 会损伤数学、表格、代码与数值密集文本；显式限定适用范围。阈值越低越严格。 |
+| `repeated_lines` → `RepeatedLinesFilter` | `max_repeated_line_fraction=0.7`：**尽管名字为 max，实际为唯一非空行数/全部非空行数的最低值**，`[0,1]`，接受 `score≥threshold`。行按单换行切分并排除纯空白行。 | 0.7 表示至少 70% 行唯一，并非允许 70% 重复。阈值越高越严格；代码与对话模板重复可能有用。 |
+| `repeated_paragraphs` → `RepeatedParagraphsFilter` | `max_repeated_paragraphs_ratio=0.7`：**实际为唯一段落数/全部段落数的最低值**，`[0,1]`，接受 `score≥threshold`。段落按双换行切分，原生切分包含空片段。 | 不能套用另一套“最大重复比例”含义；文档格式、连续空段改变结果，需审查格式分层。 |
+
+原生规则实现位置：[字符串/词数规则](../../nemo_curator/stages/text/filters/heuristic/string.py)、[重复规则](../../nemo_curator/stages/text/filters/heuristic/repetition/repetition.py)、[词/行/段切分](../../nemo_curator/stages/text/utils/text_utils.py)。不重写这些分数公式；若要修正上游行为，用新组件版本和对照实验。
+
+输出统计使用 `trace_rule_score_<i>`，原生阈值判断使用 `trace_rule_pass_<i>`；i 是本轮有序列表从 0 开始的下标，不是质量桶。`trace_rule_decision` 定义最终 `keep` 布尔值、`reason_code`，以及失败/跳过/已执行规则 ID 列表。非适用规则的原生统计即使已计算，也不参与最终决定。当前统计为 CPU 的 NeMo 启发式方法，不是 L3 的模型质量评分。
+
+## 运行前检查参数
+
+`preflight --config <path> --until <boundary>` 检查实际输入与有效政策；`boundary` 为 `ingest/normalize/clean/dedup/decontam`，默认 `clean`。`--from-l0` 和 `--from-l1` 是可重复的固定输入产物 ID 参数，两者互斥；使用它们时检查真实封存路径，不要求旧的外部源文件路径仍存在。`--static-only` 为布尔开关，默认关闭；开启后跳过 Linux/CUDA 模块要求，只确认数据/配置静态检查，不授予本机运行资格。
+
+输出 `errors` 非空则退出码 2；`static_checks_passed` 与 `can_start_formal_run` 分开记录。检查器验证真实 Parquet metadata、每片正文列、source/merged 记录上限、合并字节上限、规则与参考政策、运行模块的可发现性，以及根仓库/recipe 声明的关键依赖版本。选中的规则及有效参数分别在 `selected_rule_policy/effective_rule_filters` 中；自定义规则按其自己的参数校验器检查，不冒充内置规则。合并原始行数只是上界，若 normalize/clean 后可能缩减到上限内则提示，实际提交仍校验真实合流数量。它不扫描所有值、不执行 Ray/GPU、不证明 NFS 原子提交或模型效果。实际运行也保存该报告并在错误时停止。
+
 ## L0 → L1：Normalize
 
 语义配置位于 `defaults.normalize`；来源字段映射仍在 `sources`。
 
 | 参数 | 定义与默认值 | 调整影响 |
 | --- | --- | --- |
-| `text_conversion` | 固定 `utf8_replace_else_str`：bytes 按 UTF-8、非法字节替换字符解码；其他非空值用 Python `str` 转为正文。 | 与 Marin 相同；不能把所有非字符串值当作错误过滤。缺失、`None` 或转换后纯空白进入完整 `rejected`。 |
+| `text_conversion` | 固定 `utf8_replace_else_str`：bytes 按 UTF-8、非法字节替换字符解码；其他非空值用 Python `str` 转为正文。 | 与 Marin 相同；不能把所有非字符串值当作错误过滤。缺失、`None` 或转换后纯空白进入完整 `rejected`；非空来源全部因此被过滤时，按 Marin 停止，保留失败 attempt，不提交空 L1。真正空输入可保存空产物。 |
 | `max_whitespace_run_chars` | 连续 Unicode 空白段最多保留的字符数，正整数，默认 **128**；保留该段前 128 个原空白字符，不统一替换成空格。 | 在 normalize 时执行，随后重新计算内容 ID；不等到 Cleaner 才第一次执行。它不是 Qwen token 长度，也不保证对任意 tokenizer 无损。 |
-| `dedup_mode` | `exact` 或 `none`，默认 `exact`；`exact` 在一个来源的全部已声明分片间按归一化内容 ID 去重。 | 不是仅对当前 batch 去重；重复项另存 Parquet。`none` 只关闭此步骤，不能关闭跨来源全局 exact。 |
+| `target_partition_bytes` | Marin 规划 normalized 分片的目标原文件字节数，正整数，默认 **268435456**（256 MiB）。分片数为 `max(1, floor(原文件总字节数/此值))`。 | 当前只接通公式得到单分片时的 ID 排序/写出；需要多片时报错，不能悄悄采用不同抽样布局。 |
+| `dedup_mode` | `exact` 或 `none`，默认 `exact`；`exact` 在一个来源的全部已声明分片间按归一化内容 ID 去重。 | 不是仅对当前 batch 去重；重复项另存 Parquet。`none` 只关闭此步骤，不能关闭跨来源全局 exact；normalize 结果仍按 ID 排序。 |
 | `bare` | 布尔值，默认 `false`；`true` 不把原始异构附加列提升到统一正文表。 | 有利于处理不同分片的异构 schema；原始文件与 `source_payload_json` 仍完整保留。 |
 | `drop_fields` | 要从提升的辅助字段中去掉的列名列表，默认 `[]`。 | 只影响视图，不删除 L0；规范化 `id/text` 和项目追踪列不能因此丢失。 |
 
@@ -71,7 +104,7 @@ NeMo `BaseFileReader/ParquetReaderStage` 负责读入，薄 Adapter 处理映射
 | `minhash.num_perms` | 每条 MinHash 的分量数，默认 **286**。 | 与 band 数联合决定候选概率与开销。 |
 | `minhash.num_bands` | LSH band 数，默认 **26**；每 band 为 `286/26=11` 个分量。 | 签名长度须整除 band 数。 |
 | `minhash.seed` | 原生特征随机化种子，整数 `[0,2^64)`，默认 **42**。 | 换 seed 就产生新特征版本。 |
-| `minhash.text_cap_chars` | 在 CleanText **之前**取原始正文前缀的字符上限，默认 **500000**。 | 只限制签名视图，不截断保存正文；记录覆盖限制。 |
+| `minhash.text_cap_chars` | 在 CleanText **之前**取原始正文前缀的字符上限，默认 **500000**；`null` 与 Marin 一样表示不设此签名前缀上限。 | 只限制签名视图，不截断保存正文；记录覆盖限制。 |
 | `verification.rule_version` | 核验规则版本，固定 `containment_ngram3_v2`。 | 新规则使用新版本和验证报告。 |
 | `verification.ngram_size` | casefold、空白切词后的连续 **word** n-gram 长度，默认 **3**。 | 不是签名用的字符 5-gram。 |
 | `verification.minimum_containment` | 成员 distinct word n-gram 被代表包含的最低比例，范围 `[0,1]`，默认 **0.75**。 | 定向包含率，不是 Jaccard；改变需审计误删、漏检和效果。 |
@@ -109,7 +142,7 @@ NeMo `BaseFileReader/ParquetReaderStage` 负责读入，薄 Adapter 处理映射
 | `estimated_feature_count` | 参考生产 Bloom 的容量估计，默认 **50000000** 个特征；对应上游名称 `ESTIMATED_DOC_COUNT`。 | 不是 eval 题目条数。上游辅助函数的 1000000 默认不是参考生产 recipe 的值。 |
 | `false_positive_rate` | 未收录单个特征的 Bloom 目标误报概率，默认 **1e-9**。 | 不是整条文档污染判断的误报率；共享片段仍需证据审计。 |
 | `common_features.source_sample_docs` | 每来源本地 DF 样本最多规划的行数，默认 **5000**。 | 实际选中的记录 ID 另存，不能每轮随机换样。 |
-| `common_features.sample_order` | 项目适配固定为 `content_id_then_record_id`，每来源按归一化内容 ID、业务 ID 升序取样。 | Marin 从固定 normalized 分片顺序取样；本项目显式固定逻辑顺序，避免 NeMo 并行任务完成顺序、重分片或新运行目录改变样本。跨框架样本总体仍需对照。 |
+| `common_features.sample_order` | 固定为 `normalized_shard_then_row`：每来源按冻结 normalized Parquet 文件名排序，再按片内行序读取前缀。 | 不重新按内容 ID 或原始 locator 排序。重分片会改变抽样总体，须生成新快照与 DF；跨框架对照必须使用同一分片清单和行序。 |
 | `common_features.source_common_fraction` | 本地 DF 共同特征比例阈值，默认 **0.005**。 | 本地阈值为 `max(source_common_min_abs, int(比例 × 非空样本文档数))`。 |
 | `common_features.source_common_min_abs` | 本地共同特征最低文档数，默认 **5**。 | 与上项取较大值；DF 在一篇文档内只计一次。 |
 | `common_features.global_sample_docs` | 每来源跨源 DF 样本最多规划的行数，默认 **1000000**。 | 不小于本地样本数；当前有界运行可取到的真实样本通常更少，须保存实际数。 |
@@ -126,18 +159,20 @@ DF 输入是本轮去全局重复前的固定比较快照；文件清单、样�
 | --- | --- |
 | `eval_catalog` | 联合目录 JSON 路径；`null` 使用随 recipe 发布的 379 项联合目录。它只定义覆盖义务，不包含实际题目。 |
 | `eval_manifest` | 实际评测文件封存清单路径；缺失时为 `null`，正式 decontam 不执行。 |
-| manifest `schema_version / kind / status` | 当前 `2.0 / decontamination_eval_manifest / sealed`；模板固定为 draft，填写模板不自动成为 sealed。 |
+| manifest `schema_version / kind / status` | 当前 `2.1 / decontamination_eval_manifest / sealed`；模板固定为 draft，填写模板不自动成为 sealed。 |
 | `eval_suite_id / revision / catalog_sha256` | 实际评测集合身份、版本及被覆盖目录的 SHA-256。更换目录需重新核对完整材料。 |
-| `targets[].target_id / scope_sha256` | 目录目标身份及该完整目录项的内容指纹；每个必需目标恰好一项，不能跳过 best-effort 项。 |
-| `coverage / expected_records` | 完整范围声明必须为 `complete`，并给出该目标完整实例的正整数记录数。Micro210 的 10 题不能冒充完整 benchmark。 |
+| `targets[].target_id / scope_sha256` | 目录目标身份及该完整目录项的内容指纹；379 项均恰好出现一次，包括 best-effort 失败项，不能从 manifest 消失。 |
+| `requirement / required_scope` | 从项目明确要求与固定 Marin 引用推导，前者为 `required/best_effort`，后者为实际须覆盖的范围。项目完整要求优先；纯 Marin 混合项只把上游 required 引用列为必需，例如 TruthfulQA 的 Micro210 固定 10 题，不把可失败的完整任务变成硬门槛。 |
+| `coverage / expected_records` | 必需或下载完成的范围为 `complete` 与正整数记录数。纯 best-effort 的实际加载失败可为 `unavailable_best_effort` 与整数 0；`pending` 不得封存。Micro210 不能代替项目明确要求的全量。 |
+| `failure_reason` | best-effort 实际失败的非空原因，必须与失败报告一致；不能用“待下载”或空目录冒充已经尝试的失败。其他项目保留 `null`。 |
 | `scope_details` | 非空结构化范围说明：实际 dataset、split、叶任务/题型、语言、长度、生成 seed/版本等，按任务适用字段填写。 |
-| `coverage_report.path / sha256` | 人工核对完整范围的 JSON 报告及其 SHA-256，路径相对 manifest 目录。报告须含相同 `target_id/scope_sha256/expected_records`、`scope_details_sha256=digest(scope_details)` 和 `status=scope_reviewed`；这里的 digest 是规范 JSON 的 SHA-256。程序验证声明一致性和计数，完整任务语义仍需人工报告审查。 |
+| `coverage_report.path / sha256` | 覆盖或实际失败报告及其 SHA-256，路径相对 manifest 目录。含相同 `target_id/scope_sha256/expected_records` 与 `scope_details_sha256=digest(scope_details)`；完成项为 `status=scope_reviewed`，尽力失败为 `status=unavailable_best_effort` 且含一致 `failure_reason`。digest 为规范 JSON 的 SHA-256。程序验证声明和计数，任务范围/失败真实性仍需证据审查。 |
 | `files[].target_id / path / sha256` | 文件所属目标、实际 Parquet 相对路径及原始文件 SHA-256，不能越出 manifest 目录或重复计算同目标的一个文件。 |
 | `files[].dataset_id / revision / split` | 真实数据集身份、固定版本及 split，必须填写。不能从目录名称猜测。 |
 | `files[].extraction_policy_version` | 选择题目、选项、答案、上下文等待匹配字段的提取策略版本。变更提取范围需重建索引。 |
 | `files[].text_field / record_id_field / record_count` | 实际正文列、稳定 eval ID 列及 Parquet 真实行数。正文、ID 非空；同一目标内 ID 唯一，各文件总行数须等于完整 expected_records。 |
 
-项目的 34 项具名要求、7 类留出集与 Marin 参考联合为 **379 个必需目标**。`eval-catalog` 查看义务，`eval-template --output ...` 只生成仓库外的 draft，`eval-check --manifest ...` 验证材料完整性。检查通过仍不是模型评测或训练准入通过。实际去污会封存使用的 Parquet 字节，并保留全部证据索引；缺少实际材料时不替换成样例 benchmark。
+项目的 34 项具名要求、7 类留出集与 Marin 参考联合为 **379 个目录目标（268 个必需、111 个纯 best-effort）**。`eval-catalog` 查看义务，`eval-template --output ...` 只生成仓库外的 draft，`eval-check --manifest ...` 验证材料完整性。检查通过仍不是模型评测或训练准入通过。实际去污会封存使用的 Parquet 字节，并保留全部证据索引；缺少实际材料时不替换成样例 benchmark。
 
 ## L3 正文 → L3 Tokenized：训练分词时机
 
@@ -163,7 +198,7 @@ L3 分两种独立 representation：**`text` 是未训练分词的 Parquet 正�
 
 `execution.backend` 选择 `xenna/ray_data` 用于普通 Stage，`executor_config` 原样传入所选 NeMo 执行器。原生 exact/LSH/CC 使用 NeMo 要求的 `RayActorPoolExecutor`；不能强行塞给普通 map executor。当前 dedup 资源采用该执行器默认配置，资源调优接口需随 Linux 适配补齐，不能伪称已支持未接线选项。
 
-`limits.max_records` 默认为 5000、允许 1–100000 条；`limits.max_input_bytes` 默认为 67108864 bytes。它们是本 recipe 当前协调器上限，不是抽样或语义删减开关；参考 Pool 也计入合流记录上限。`--resume-run-id` 只在代码、依赖、所有有效配置、profile、输入引用完全相同时恢复；改变操作需新运行。`--from-l0` 选择封存原件重新 normalize，`--from-l1` 选择固定统一记录重新 clean；两者不能同时指定。
+`limits.max_records` 默认为 5000、允许 1–100000 条；`limits.max_input_bytes` 默认为 67108864 bytes。它们是本 recipe 当前协调器上限，不是抽样或语义删减开关；参考 Pool 也计入合流记录上限。`--resume-run-id` 只在代码、已记录的关键依赖、所有有效配置、profile、输入引用完全相同时恢复；记录包含 Ray/Xenna、PyArrow、RAPIDS/cuDF/图组件、CuPy/RMM 与 dupekit 版本或原生指纹。它不自动认证驱动和硬件的数值等价，改变这些条件仍需运行验证。改变操作需新运行。`--from-l0` 选择封存原件重新 normalize，`--from-l1` 选择固定统一记录重新 clean；两者不能同时指定。
 
 质量与 Data Mix 的模型参数、percentile、20 域、token inventory、Base checkpoint、有效预算、seed、曝光限制继续见 README 共用参考。CPT 和 from-scratch 分组验证，不能混合拟合 Predictor。所有改变正文、筛选、评分或采样行为的 profile/组件仍须完成算法对照、管线集成、配对 Proxy/CPT 与独立复验，程序可运行不等于已发布的策略。
 

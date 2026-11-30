@@ -20,7 +20,7 @@ from .dedup import (
     verify_candidates,
 )
 from .profiles import common_policy, source_profile
-from .source_adapter import normalize_records
+from .source_adapter import normalize_records, require_normalization_partition, require_normalized_output
 from .source_adapter import read_raw_records as _read_raw
 from .source_adapter import source_inventory as _source_inventory
 from .tracking import TrackedRun
@@ -70,6 +70,10 @@ class ReferencePipeline(TrackedRun):
         raw_manifest = self.store.verify(raw)
         provenance = raw_manifest["metadata"]
         profile = source_profile(self.config, source["source_id"])
+        require_normalization_partition(
+            sum(item["bytes"] for item in provenance["files"]),
+            profile["policy"]["normalize"]["target_partition_bytes"],
+        )
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             rows, errors = normalize_records(
@@ -108,6 +112,9 @@ class ReferencePipeline(TrackedRun):
             _lineage(snapshot, raw, rows)
             _lineage(snapshot, raw, errors, "errors")
             _lineage(snapshot, raw, excluded, "rejected")
+            require_normalized_output(
+                len(rows) + len(errors) + len(excluded), len(rows), source.get("text_field", "text")
+            )
             return {
                 "level": "L1",
                 "normalization_status": "completed",
@@ -115,6 +122,7 @@ class ReferencePipeline(TrackedRun):
                 "error_records": len(errors),
                 "source_id": source["source_id"],
                 "processing_profile": profile,
+                "normalization_order_status": "completed",
             }
 
         parameters = {

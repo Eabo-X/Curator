@@ -133,7 +133,7 @@ def normalize_records(  # noqa: PLR0913
             else {
                 key: value
                 for key, value in payload.items()
-                if key not in replaced and key not in policy["drop_fields"]
+                if key not in replaced and not key.startswith("trace_") and key not in policy["drop_fields"]
             }
         )
         rows.append(
@@ -160,6 +160,25 @@ def normalize_records(  # noqa: PLR0913
 
 def limit_whitespace(text: str, cap: int) -> str:
     return re.sub(r"\s{" + str(cap + 1) + r",}", lambda match: match.group(0)[:cap], text)
+
+
+def require_normalized_output(input_records: int, output_records: int, text_field: str) -> None:
+    if input_records > 0 and output_records == 0:
+        msg = (
+            f"All {input_records} records were filtered during normalize; check missing/empty text and text_field={text_field!r}. "
+            "Marin rejects this nonempty-but-all-filtered source; its L0 and failed-attempt evidence remain available."
+        )
+        raise ContractError(msg)
+
+
+def require_normalization_partition(total_bytes: int, target_partition_bytes: int) -> None:
+    partitions = max(1, total_bytes // target_partition_bytes)
+    if partitions > 1:
+        msg = (
+            f"Marin plans {partitions} normalized partitions at target_partition_bytes={target_partition_bytes}; "
+            "this bounded adapter supports its single-partition path only. Distributed Marin-equivalent repartitioning is pending."
+        )
+        raise ContractError(msg)
 
 
 def nonempty_text(text: str) -> bool:

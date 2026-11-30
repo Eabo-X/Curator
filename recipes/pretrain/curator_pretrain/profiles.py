@@ -41,6 +41,7 @@ def _positive(value: object, name: str) -> None:
 def validate_policy(policy: dict[str, Any]) -> None:
     normalize = policy["normalize"]
     _positive(normalize["max_whitespace_run_chars"], "max_whitespace_run_chars")
+    _positive(normalize["target_partition_bytes"], "target_partition_bytes")
     if (
         normalize["dedup_mode"] not in {"exact", "none"}
         or not isinstance(normalize["bare"], bool)
@@ -77,8 +78,8 @@ def validate_policy(policy: dict[str, Any]) -> None:
     for name, value in df.items():
         if name not in {"source_common_fraction", "sample_order"}:
             _positive(value, name)
-    if df["sample_order"] != "content_id_then_record_id":
-        msg = "Common-feature samples require deterministic normalized-content and record-ID ordering"
+    if df["sample_order"] != "normalized_shard_then_row":
+        msg = "Marin common-feature samples consume sorted normalized shards in their stored row order"
         raise ContractError(msg)
     if not 0 <= df["source_common_fraction"] <= 1 or df["global_sample_docs"] < df["source_sample_docs"]:
         msg = "Invalid common-feature document-frequency policy"

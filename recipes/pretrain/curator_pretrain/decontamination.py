@@ -56,7 +56,9 @@ def eval_feature_rows(
     ngram = ngram_config(policy)
     for row in rows:
         hashes = sorted({_bloom_hash(feature) for feature in _extract_features(row[entry["text_field"]], ngram)})
-        if not hashes or not _document_overlap_and_matches(row[entry["text_field"]], set(hashes), ngram)[1]:
+        if entry.get("require_self_match", True) and (
+            not hashes or not _document_overlap_and_matches(row[entry["text_field"]], set(hashes), ngram)[1]
+        ):
             msg = "Every required eval record must emit usable features and self-match; fix its extraction policy instead of silently omitting it"
             raise ContractError(msg)
         for value in hashes:
@@ -78,6 +80,7 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
     _freeze_coverage_reports(manifest, folder / "sealed-coverage")
     bloom = dupekit.Bloom(policy["estimated_feature_count"], policy["false_positive_rate"])
     features = 0
+    requirements = {target["target_id"]: target["requirement"] for target in manifest["targets"]}
     for index, entry in enumerate(manifest["files"]):
         path = Path(manifest["manifest_directory"]) / entry["path"]
         if file_sha256(path) != entry["sha256"]:
@@ -94,7 +97,10 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
             name=f"marin_eval_index_{index}",
             stages=[
                 ParquetReaderStage(fields=[entry["text_field"], entry["record_id_field"]]),
-                EvalFeatureStage(entry=entry, policy=policy),
+                EvalFeatureStage(
+                    entry={**entry, "require_self_match": requirements[entry["target_id"]] == "required"},
+                    policy=policy,
+                ),
                 ParquetWriter(path=str(folder / f"index-{index:06d}"), mode="error"),
             ],
         ).run(executor=executor, initial_tasks=[FileGroupTask(data=[str(frozen)], dataset_name="sealed_eval")])
@@ -137,17 +143,16 @@ def common_feature_drop_sets(
     membership: Container[int],
     policy: dict[str, Any],
 ) -> tuple[dict[str, frozenset[int]], list[dict[str, Any]]]:
-    """Use per-document DF and the pinned source/global thresholds, not TF."""
+    """Consume frozen normalized shard/row order with Marin's per-document DF."""
     by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         by_source[row["trace_source_id"]].append(row)
     ngram, settings = ngram_config(policy), policy["common_features"]
     local_drops, global_counts, global_sources, evidence = {}, Counter(), Counter(), []
     for source, values in sorted(by_source.items()):
-        source_rows = sorted(values, key=lambda row: (row["trace_content_hash"], row["trace_record_id"]))
         local_counts, source_global_counts = Counter(), Counter()
         local_documents = global_documents = 0
-        for index, row in enumerate(source_rows[: settings["global_sample_docs"]]):
+        for index, row in enumerate(values[: settings["global_sample_docs"]]):
             text = row["text"]
             if not text:
                 continue

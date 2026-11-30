@@ -18,10 +18,21 @@ if TYPE_CHECKING:
     from nemo_curator.stages.base import ProcessingStage
 
 SLOTS = frozenset(
-    {"cleaner", "after_clean", "dedup", "decontamination", "quality", "domains", "tokenizer", "data_mix"}
+    {"cleaner", "after_clean", "rules", "dedup", "decontamination", "quality", "domains", "tokenizer", "data_mix"}
 )
-ACTIVE_SLOTS = frozenset({"cleaner", "after_clean"})
+ACTIVE_SLOTS = frozenset({"cleaner", "after_clean", "rules"})
 _REGISTRY: dict[tuple[str, str, str], ComponentSpec] = {}
+
+
+def _parameter_function(function: Callable, role: str) -> None:
+    if not inspect.isfunction(function) or function.__name__ == "<lambda>":
+        msg = f"A component {role} must be a named Python function"
+        raise ContractError(msg)
+    try:
+        inspect.signature(function).bind({})
+    except TypeError as exc:
+        msg = f"A component {role} must accept one effective-parameter dictionary"
+        raise ContractError(msg) from exc
 
 
 @dataclass(frozen=True)
@@ -32,6 +43,7 @@ class ComponentSpec:
     factory: Callable[[dict[str, Any]], list[ProcessingStage]]
     parameter_definitions: Mapping[str, str]
     defaults: Mapping[str, Any]
+    validate_parameters: Callable[[dict[str, Any]], None] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not isinstance(self.version, str):
@@ -39,14 +51,12 @@ class ComponentSpec:
             raise ContractError(msg)
         validate_id(self.name)
         validate_id(self.version)
-        if self.slot not in SLOTS or not inspect.isfunction(self.factory):
+        if self.slot not in SLOTS:
             msg = "A component needs a declared slot and a named Python factory function"
             raise ContractError(msg)
-        try:
-            inspect.signature(self.factory).bind({})
-        except TypeError as exc:
-            msg = "A component factory must accept one effective-parameter dictionary"
-            raise ContractError(msg) from exc
+        _parameter_function(self.factory, "factory")
+        if self.validate_parameters is not None:
+            _parameter_function(self.validate_parameters, "parameter validator")
         if not isinstance(self.parameter_definitions, Mapping) or not isinstance(self.defaults, Mapping):
             msg = "Component definitions and defaults must be mappings"
             raise ContractError(msg)
@@ -119,7 +129,19 @@ def resolve_component(slot: str, selection: dict[str, Any]) -> BoundComponent:
         msg = "Component parameters contain unknown keys or omit required values"
         raise ContractError(msg)
     canonical_json(effective)
+    if spec.validate_parameters is not None:
+        spec.validate_parameters(deepcopy(effective))
     return BoundComponent(spec, effective)
+
+
+def _tracked_functions(binding: BoundComponent, recipe_dir: Path) -> None:
+    for function in (binding.spec.factory, binding.spec.validate_parameters):
+        if function is None:
+            continue
+        source = inspect.getsourcefile(function)
+        if source is None or not Path(source).resolve().is_relative_to(recipe_dir):
+            msg = "Component factories and validators must be captured in the recipe source snapshot"
+            raise ContractError(msg)
 
 
 def resolve_extensions(config: dict[str, Any], recipe_dir: Path) -> dict[str, list[BoundComponent]]:
@@ -152,19 +174,19 @@ def resolve_extensions(config: dict[str, Any], recipe_dir: Path) -> dict[str, li
         selected[slot] = [resolve_component(slot, item) for item in selections]
     for bindings in selected.values():
         for binding in bindings:
-            source = inspect.getsourcefile(binding.spec.factory)
-            if source is None or not Path(source).resolve().is_relative_to(recipe_dir):
-                msg = "A component factory must be captured in the recipe source snapshot"
-                raise ContractError(msg)
+            _tracked_functions(binding, recipe_dir)
     return selected
 
 
 def component_catalog(config: dict[str, Any], recipe_dir: Path) -> dict[str, Any]:
+    from .rules import rule_catalog
+
     selected = resolve_extensions(config, recipe_dir)
     return {
         "active_slots": sorted(ACTIVE_SLOTS),
         "reserved_slots": sorted(SLOTS - ACTIVE_SLOTS),
         "factories_instantiated": False,
+        "native_rule_filters": rule_catalog(),
         "registered": [
             {
                 "slot": spec.slot,
@@ -198,5 +220,32 @@ register_component(
             "max_whitespace_run_chars": "Positive integer Unicode characters retained per whitespace run; default 128 from the pinned Marin profile; changing it changes formatting semantics."
         },
         defaults={"max_whitespace_run_chars": 128},
+    )
+)
+
+
+def _build_nemo_rules(parameters: dict[str, Any]) -> list[ProcessingStage]:
+    from .rules import build_rule_stages
+
+    return build_rule_stages(parameters)
+
+
+def _validate_nemo_rules(parameters: dict[str, Any]) -> None:
+    from .rules import validate_rule_parameters
+
+    validate_rule_parameters(parameters)
+
+
+register_component(
+    ComponentSpec(
+        name="nemo_heuristic_rules",
+        version="1",
+        slot="rules",
+        factory=_build_nemo_rules,
+        parameter_definitions={
+            "filters": "Nonempty ordered native rule selections; each declares id, name, parameters and optional language/data-type applicability; all applicable rules must pass. Definitions and defaults are listed in components.native_rule_filters and PARAMETERS.md."
+        },
+        defaults={},
+        validate_parameters=_validate_nemo_rules,
     )
 )

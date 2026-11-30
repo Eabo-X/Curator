@@ -15,7 +15,7 @@
 | --- | --- |
 | `level` | `L0` 至 `L4` 的处理完成等级，系统生成。独立属性和报告不授予等级。 |
 | `level_schema_version` | 等级语义版本，当前 `2.0`；正文与 metadata 一致。 |
-| `publication_schema_version` | 提交检查版本，当前 `1.0`，由 Snapshot 写入；用于区别旧的字符串声明和当前实际依赖检查。 |
+| `publication_schema_version` | 提交检查版本，当前 `1.1`，由 Snapshot 写入；用于区别旧的字符串声明和当前实际依赖检查。 |
 | `artifact_kind` | `corpus` 为分级语料，`attributes` 为记录属性，`report` 为政策/映射/验证表；省略时按 `corpus`。 |
 | `data_types` | 非空类型列表：`web/code/math/synthetic/long_context/reasoning/agentic/other`，可以多选；既不是质量桶，也不是语义 domain。当前来源配置赋给该来源全部记录，混合来源需拆成可说明的配置或增加通用逐条 Adapter。 |
 | `language` | 语种字符串，如 `zh/en`；未知显式为 `null`，不能猜测。当前配置不是自动语言识别，修改分类规则须版本化。 |
@@ -53,9 +53,13 @@ L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项�
 | `trace_processing_profile` / `trace_processing_profile_sha256` | 所用具名处理政策及其有效语义指纹；记录来源例外的依据。 |
 | `trace_keep_fuzzy_duplicates` | profile 的 fuzzy 保留选择；`true` 不豁免检测、exact 和 eval 去污。 |
 
-**提交检查**：业务 ID 全局唯一、追踪字段非空、来源快照真实存在于输入祖先；locator 与原始文件及行范围一致；当前正文非空且内容 hash 正确；等级与 manifest 一致。删除和错误必须保存完整记录、原因与 lineage。空结果也显式物化，保留原始依赖。
+**提交检查**：业务 ID 全局唯一、追踪字段非空、来源快照真实存在于输入祖先；locator 与原始文件及行范围一致；当前正文非空且内容 hash 正确；等级与 manifest 一致。删除和错误必须保存完整记录、原因与 lineage。真正空输入及实验清洗的空结果也显式物化，保留原始依赖；非空原始来源在 normalize 中全部缺正文/空白时，按 Marin 失败，不发布 L1。
 
 **停留规则**：只做 normalize、正文清洗、跨源 exact/fuzzy 或 substring 后，均停在 L1。新 normalize 从同一 L0 得到 L1-A/B；新 Cleaner 从同一 L1 得到两个 L1 候选；不能用候选方法名称代替新版本。
+
+正文 map 的诊断快照使用 `processing_role=record_map`、`map_parent_artifact_id` 和 `selection_status=pending`：分别标识一对一变换、真实输入和待保留/排除的状态。它保留同一完整输入集合及原始定位，允许 Cleaner 暂时把正文改成空字符串，以便下一步保存完整 rejected，不能因提前提交检查而中断整批；内容 hash 仍须正确。这类快照不接受为 `--from-l1` 或参考 Pool。只有最终 selection 后的 `selection_status=completed` 结果可作为清洗贡献交付；null 正文仍是组件契约错误。它不构成新的数据层级，始终不能跳到 L2。
+
+可选的逐条 `trace_rule_score_<i>/trace_rule_pass_<i>/trace_rule_decision` 是规则清洗统计与保留证据，不是 L3 模型质量评分；完整字段、scope、默认值与陷阱见[首次贡献指南](START_HERE.md)及[参数表](PARAMETERS.md#可选-rule-based-过滤原生-nemo-规则)。原始来源自带 `trace_*` 不作为项目可信字段提升，原值保留在 payload 和 L0。
 
 ## L2：在固定原数据集与 eval 范围下完成去重、去污
 
@@ -77,9 +81,9 @@ L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项�
 
 逐条继承 L1 全部追踪、正文和类型标签。去重属性、污染命中、公共特征 DF、完整 rejected、decisions 和 lineage 随对应产物保存；`trace_decon_result.contaminated` 是明确布尔判定，相关特征与 eval 索引用于解释命中。检测属性不构成 quality score。
 
-**提交检查**：真实解析、验证并沿输入依赖消费上述产物；dedup 的保留、排除和决定覆盖完整输入，保留集合与检测决定一致；去污消费同一 dedup 结果，逐条有判定；L2 恰好为未污染集合，正文与来源不变。重新校验本次运行封存的原始 manifest/catalog 字节、379 项范围声明、实际 eval Parquet、唯一 eval ID、记录数和 coverage report；不依赖外部原始路径之后仍可访问。
+**提交检查**：真实解析、验证并沿输入依赖消费上述产物；dedup 的保留、排除和决定覆盖完整输入，保留集合与检测决定一致；去污消费同一 dedup 结果，逐条有判定；L2 恰好为未污染集合，正文与来源不变。重新校验本次运行封存的原始 manifest/catalog 字节、379 项范围与必需/尽力状态声明、实际 eval Parquet、唯一 eval ID、记录数和 coverage report；不依赖外部原始路径之后仍可访问。
 
-**当前状态**：只拿到待物化联合目录，尚未拿到实际 eval。正式去污、合格 L2 及所有依赖它的运行继续等待。合成 contract fixture 只验证边界，不是正式 eval 验收。未来更新 eval 或参考 Pool 时生成新 L2，旧版本继续保留其旧范围身份。
+**当前状态**：用户提供的联合目录已接入；实际材料在[团队 eval 目录](EVAL_BENCH.md)准备，完整范围的物化与封存尚未完成。正式去污、合格 L2 及所有依赖它的运行继续等待。合成 contract fixture 只验证边界，不是正式 eval 验收。未来更新 eval 或参考 Pool 时生成新 L2，旧版本继续保留其旧范围身份。
 
 ## L3：同一 L2 的评分与聚类完整合并
 
@@ -146,6 +150,8 @@ Tokenized metadata 的 `text_parent_artifact_id` 必须指向实际消费且通�
 | L4 | 对应 cohort/protocol/result 的专项升级检查 | 专项实际实验、定量标准及通过报告 |
 | Pool/Mix 准入 | 明确关闭手动 `eligible_for_training=true` | CLIMB 训练/评测/Predictor 接线、实际入池决策和训练包发布 |
 
-旧产物不可覆盖或补写 `_SUCCESS`。缺少当前 publication 检查的旧 L2/L3/L4 不得直接充当新的升级父版本；保留旧版本，显式重跑或完成可审查迁移后发布新产物。
+旧产物不可覆盖或补写 `_SUCCESS`。Normalize 最终结果另以 `processing_role=normalization_order`、`normalization_parent_artifact_id` 标识排序父版本；提交器核对同一完整记录集合和单片 ID 顺序。`normalization_order_status=pending/completed` 区分未完成与已完成排序；只有 completed 才是主线最终 normalize 输出。Exact/fuzzy/decontam 检测后尚未选择的诊断快照使用 `selection_status=pending`；这些中间状态均不能从 `--from-l1` 或参考 Pool 接入。
+
+当前 `publication_schema_version=1.1` 标识提交检查版本，独立于层级语义 `2.0`；它增加完整 map cohort、待选择状态及来源载荷/原 ID/版本保留检查。缺少当前 publication 检查的旧 L1/L2 不得直接作为固定输入，旧 L3/L4 不得直接充当新的升级父版本；保留旧版本，显式重跑或完成可审查迁移后发布新产物。
 
 实现位置：[contracts.py](curator_pretrain/contracts.py) 定义状态及引用字段，[artifacts.py](curator_pretrain/artifacts.py) 负责提交，[boundaries.py](curator_pretrain/boundaries.py) 核对真实依赖与逐条结果，[reports.py](curator_pretrain/reports.py) 核对政策/映射/协议/结果，[eval_catalog.py](curator_pretrain/eval_catalog.py) 核对完整 eval 覆盖。所有检查都是输入明确的通用接口，不按数据集文件名增加算法分支。

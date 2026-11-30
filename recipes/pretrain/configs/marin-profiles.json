@@ -8,7 +8,8 @@
       "max_whitespace_run_chars": 128,
       "bare": false,
       "drop_fields": [],
-      "dedup_mode": "exact"
+      "dedup_mode": "exact",
+      "target_partition_bytes": 268435456
     },
     "dedup": {
       "minhash": {
@@ -52,18 +53,18 @@
         "global_sample_docs": 1000000,
         "global_common_min_abs": 50,
         "global_common_min_sources": 3,
-        "sample_order": "content_id_then_record_id"
+        "sample_order": "normalized_shard_then_row"
       }
     }
   },
   "profiles": {
     "marin_default": {
-      "version": "1",
+      "version": "2",
       "description": "Pinned Marin baseline, with complete provenance and rejection retention.",
       "overrides": {}
     },
     "marin_keep_fuzzy": {
-      "version": "1",
+      "version": "2",
       "description": "Marin reference source policy: retain marked fuzzy duplicates; exact and decontamination still apply.",
       "overrides": {
         "dedup": {
@@ -72,7 +73,7 @@
       }
     },
     "marin_bare": {
-      "version": "1",
+      "version": "2",
       "description": "Drop heterogeneous auxiliary columns in the normalized view; raw bytes and source payload remain preserved.",
       "overrides": {
         "normalize": {
@@ -81,7 +82,7 @@
       }
     },
     "marin_no_local_exact": {
-      "version": "1",
+      "version": "2",
       "description": "Explicit source normalization exception; global exact dedup still applies. Requires source-specific validation.",
       "overrides": {
         "normalize": {

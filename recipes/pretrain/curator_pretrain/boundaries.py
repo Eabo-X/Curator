@@ -16,7 +16,10 @@ from .reports import domain_mapping, quality_policies, require, resolve_report
 if TYPE_CHECKING:
     from .artifacts import Snapshot
 
-PUBLICATION_SCHEMA_VERSION = "1.0"
+PUBLICATION_SCHEMA_VERSION = "1.1"
+ORIGIN_FIELDS = frozenset(
+    {"trace_source_locator", "trace_source_record_id", "trace_source_revision", "source_payload_json"}
+)
 L2_EVIDENCE_FIELDS = (
     "dedup_reference_pool_artifact_id",
     "dedup_evidence_artifact_id",
@@ -97,7 +100,7 @@ def _raw(snapshot: Snapshot, metadata: dict[str, Any]) -> None:
     )
 
 
-def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict) -> None:
+def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, allow_blank: bool = False) -> None:
     raw = {
         manifest["metadata"].get("source_snapshot_id"): (ref, manifest["metadata"])
         for ref, manifest in proofs.values()
@@ -132,7 +135,7 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict) -> No
         if "text" in row:
             require(
                 isinstance(row["text"], str)
-                and bool(row["text"].strip())
+                and (allow_blank or bool(row["text"].strip()))
                 and content_id(row["text"]) == row["trace_content_hash"] == row.get("id"),
                 "Text records need nonblank text and an XXH3 content hash of the actual saved text",
             )
@@ -183,7 +186,7 @@ def _selection(snapshot: Snapshot, selected: ArtifactRef, marked: ArtifactRef) -
     _same_records(
         output,
         {key: source[key] for key in output},
-        (PROTECTED_COLUMNS - {"level"}) | {"text", "trace_source_locator", "data_types", "language"},
+        (PROTECTED_COLUMNS - {"level"}) | ORIGIN_FIELDS | {"text", "data_types", "language"},
     )
 
 
@@ -225,7 +228,7 @@ def _l2(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) 
     _same_records(
         source,
         _keyed(snapshot.store.read_rows(selected)),
-        (PROTECTED_COLUMNS - {"level"}) | {"text", "trace_source_locator", "data_types", "language"},
+        (PROTECTED_COLUMNS - {"level"}) | ORIGIN_FIELDS | {"text", "data_types", "language"},
     )
     require(
         all(
@@ -236,7 +239,7 @@ def _l2(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) 
         "Every deduplicated document needs a definite contamination decision",
     )
     expected = {key: row for key, row in source.items() if not row["trace_decon_result"]["contaminated"]}
-    _same_records(data, expected, (PROTECTED_COLUMNS - {"level"}) | {"text"})
+    _same_records(data, expected, (PROTECTED_COLUMNS - {"level"}) | ORIGIN_FIELDS | {"text", "data_types", "language"})
     rejected, decisions = _keyed(rows_in(snapshot, "rejected")), _keyed(rows_in(snapshot, "decisions"))
     require(
         set(rejected) == set(source) - set(data) and set(decisions) == set(source),
@@ -293,7 +296,7 @@ def _l3(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) 
         set(qrows) == set(drows) == set(original) == set(data),
         "Scoring and clustering must cover the same complete L2 cohort",
     )
-    _same_records(data, original, (PROTECTED_COLUMNS - {"level"}) | {"text", "data_types", "language"})
+    _same_records(data, original, (PROTECTED_COLUMNS - {"level"}) | ORIGIN_FIELDS | {"text", "data_types", "language"})
     identities = list(data)
     policies = quality_policies(policy_manifest["metadata"])
     require(
@@ -379,8 +382,24 @@ def _l4(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) 
         data,
         original,
         (PROTECTED_COLUMNS - {"level"})
+        | ORIGIN_FIELDS
         | scores
         | {"text", "data_types", "language", "cluster_id", "quality_bucket", "domain_id"},
+    )
+
+
+def _normalization_order(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) -> None:
+    parent, _ = _consumed(
+        proofs, metadata.get("normalization_parent_artifact_id"), "Normalization ordering must consume its real parent"
+    )
+    original = _keyed(snapshot.store.read_rows(parent))
+    _same_records(data, original, PROTECTED_COLUMNS | ORIGIN_FIELDS | {"id", "text", "data_types", "language"})
+    order = [(row["id"], row["trace_record_id"]) for row in data.values()]
+    require(
+        len(list((snapshot.work / "data").glob("*.parquet"))) == 1
+        and order == sorted(order)
+        and metadata.get("source_local_exact_status") in {"completed", "disabled_by_profile"},
+        "The bounded Marin normalized view must be one ID-sorted shard after the declared local exact policy",
     )
 
 
@@ -399,9 +418,30 @@ def validate_publication(snapshot: Snapshot, metadata: dict[str, Any]) -> None:
         return
     data = _keyed(rows_in(snapshot))
     proofs = ancestors(snapshot)
-    _origins(snapshot, list(data.values()), proofs)
+    pending_map = metadata["level"] == "L1" and metadata.get("processing_role") == "record_map"
+    _origins(
+        snapshot,
+        list(data.values()),
+        proofs,
+        allow_blank=pending_map and metadata.get("selection_status") == "pending",
+    )
     level = metadata["level"]
-    if level == "L2":
+    if level == "L1" and metadata.get("processing_role") == "record_map":
+        require(
+            metadata.get("selection_status") == "pending",
+            "A map is an unselected working snapshot; final selection must run before contribution",
+        )
+        parent, _ = _consumed(
+            proofs, metadata.get("map_parent_artifact_id"), "A record map must consume its actual parent"
+        )
+        _same_records(
+            data,
+            _keyed(snapshot.store.read_rows(parent)),
+            (PROTECTED_COLUMNS - {"trace_content_hash", "level"}) | ORIGIN_FIELDS,
+        )
+    elif level == "L1" and metadata.get("processing_role") == "normalization_order":
+        _normalization_order(snapshot, metadata, data, proofs)
+    elif level == "L2":
         _l2(snapshot, metadata, data, proofs)
     elif level == "L3" and metadata.get("representation", "text") == "text":
         _l3(snapshot, metadata, data, proofs)

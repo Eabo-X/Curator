@@ -34,8 +34,19 @@ def write_native_fragment(
     """Delegate Parquet formatting to NeMo; add only the immutable commit receipt."""
     table = batch.to_pyarrow()
     types = {**RECORD_COLUMN_TYPES, KEEP_FIELD: pa.bool_()}
+    types["trace_rule_decision"] = pa.struct(
+        [
+            ("keep", pa.bool_()),
+            ("reason_code", pa.string()),
+            ("failed_rules", pa.list_(pa.string())),
+            ("skipped_rules", pa.list_(pa.string())),
+            ("evaluated_rules", pa.list_(pa.string())),
+        ]
+    )
+    types.update({name: pa.float64() for name in table.column_names if name.startswith("trace_rule_score_")})
+    types.update({name: pa.bool_() for name in table.column_names if name.startswith("trace_rule_pass_")})
     for name in set(table.column_names) & set(types):
-        if table.num_rows == 0 or pa.types.is_null(table[name].type):
+        if table.num_rows == 0 or pa.types.is_null(table[name].type) or name.startswith("trace_rule_"):
             table = table.set_column(table.schema.get_field_index(name), name, pc.cast(table[name], types[name]))
     if context.channel == "data":
         validate_tracing_columns(table)
@@ -97,6 +108,54 @@ class MarinWhitespaceModifier(DocumentModifier):
 
     def modify_document(self, text: str) -> str:
         return limit_whitespace(text, self.cap)
+
+
+@dataclass
+class ClearRuleSignals(ProcessingStage[DocumentBatch, DocumentBatch]):
+    """A new cleaning application must not inherit previous rule decisions."""
+
+    name: str = "clear_previous_rule_signals"
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], ["text"]
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], []
+
+    def process(self, batch: DocumentBatch) -> DocumentBatch:
+        table = batch.to_pyarrow()
+        stale = [
+            name
+            for name in table.column_names
+            if name.startswith("trace_rule_") or name in {KEEP_FIELD, "trace_selection_reason"}
+        ]
+        return DocumentBatch(
+            dataset_name=batch.dataset_name,
+            data=table.drop_columns(stale),
+            _metadata=batch._metadata,
+            _stage_perf=batch._stage_perf,
+        )
+
+
+@dataclass
+class MarinNormalizationOrderStage(ProcessingStage[DocumentBatch, DocumentBatch]):
+    """Match the single-partition Marin normalized view within the bounded adapter."""
+
+    name: str = "marin_normalization_order"
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], ["id", "trace_record_id"]
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], []
+
+    def process(self, batch: DocumentBatch) -> DocumentBatch:
+        return DocumentBatch(
+            dataset_name=batch.dataset_name,
+            data=batch.to_pyarrow().sort_by([("id", "ascending"), ("trace_record_id", "ascending")]),
+            _metadata=batch._metadata,
+            _stage_perf=batch._stage_perf,
+        )
 
 
 @dataclass(kw_only=True)

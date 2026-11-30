@@ -9,7 +9,7 @@
   "required_before_sealing": [
     "固定项目各任务的实际 dataset ID、revision、split、语言/题型范围与记录清单。",
     "固定 lm-eval-harness 的实际版本或提交，展开任务组并核对叶任务与记录数。",
-    "补齐项目要求的完整任务范围；历史 best-effort 失败项显式处理，不算作成功覆盖。",
+    "补齐项目要求和 Marin 必需项的完整范围；Marin best-effort 项逐项登记实际成功或失败，失败不得计为成功覆盖。",
     "记录提取策略版本、输出 Parquet 文件、逐文件 SHA-256 与实际记录数。",
     "RULER 等生成式评测另固定生成器版本、seed、长度与实例清单。",
     "按同源题目身份和文本 hash 去重，同时保留所有原始参考归属。"
@@ -31,7 +31,7 @@
   },
   "notes": [
     "目录项不是题目数；任务组与语种分支保留，题目级并集在物化后按来源身份及标准化题目 hash 计算。",
-    "联合目录中的全部项都是目标范围；不继承 Marin 的 best-effort 跳过政策，未能物化的项目须显式标为未齐备。",
+    "379 项均须在 manifest 中显式交代；物化验收沿用 Marin 必需/尽力区分。项目明确要求的完整范围与 Marin 必需项必须完整；纯 best-effort 项可记录实际加载失败、零记录和失败报告，不冒称已覆盖。",
     "Micro210 每项只含 10 个固定实例；与项目重叠的 MBPP+、CRUXEval-I/O、OlympiadBench 等按项目要求补到完整范围。",
     "MMLU-Redux 2.0 与原 MMLU 保持不同身份；GPQA、GPQA Diamond、SuperGPQA 保持不同身份。",
     "RULER Multi-key 与 RULER v1 全套按一个 benchmark 合并，保留所有要求的长度/任务/seed 配置。",
@@ -43,15 +43,15 @@
   "coverage_labels": {
     "full": "Marin 声明完整任务；仍需核对实际 manifest 和项目版本",
     "micro_only": "Marin 补充集只有 10 题；联合目标要求补齐完整范围",
-    "best_effort": "Marin 全量配置可加载失败；联合目标要求补齐",
-    "best_effort_plus_micro": "Marin 全量配置可失败，另有 Micro210 10 题；联合目标要求补齐",
+    "best_effort": "Marin 全量配置可加载失败；项目明确要求则补齐，否则沿用 Marin 尽力加载标准",
+    "best_effort_plus_micro": "Marin 全量配置可失败，另有 Micro210 10 题；项目明确要求则补齐，否则沿用 Marin 尽力加载标准",
     "version_alignment": "仅有相关旧版本，须独立登记并核对修订",
     "math_superset_plus_micro": "原 MATH 为候选上位保护集，另有 Micro210 10 题；须逐题对齐",
     "language_partial": "Marin 只列出六语种；联合目标覆盖全部实际评测语言",
     "missing": "Marin 去污输入未发现对应项目要求；须新增",
     "custom": "项目自建留出；须提供固定记录清单",
     "marin_declared_required": "Marin 其他必需参考项；保留其固定范围",
-    "marin_best_effort_unverified": "Marin 其他可跳过候选项；须逐项记录成功或失败",
+    "marin_best_effort_unverified": "Marin 其他可跳过候选项；须逐项记录实际成功或失败；允许失败而不计为覆盖",
     "marin_scope_mixed": "同一目标包含 Marin 必需的小范围引用和可跳过的完整引用；必须分别核对并补齐"
   },
   "source_code_fingerprints": {
@@ -13636,5 +13636,6 @@
     "https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/experiments/datakit/decontam/prepare_eval_corpus.py",
     "https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/experiments/evals/task_configs.py",
     "https://github.com/marin-community/marin/blob/e19b29901a8da95c5898d38973448ecf61509fa2/experiments/datakit/decontam/pinned_references.py"
-  ]
+  ],
+  "acceptance_policy": "marin_required_and_best_effort_v1"
 }

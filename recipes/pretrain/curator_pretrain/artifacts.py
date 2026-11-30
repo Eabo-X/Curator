@@ -127,6 +127,14 @@ def capture_code(repository: Path, recipe_dir: Path) -> tuple[dict[str, Any], by
         "cosmos-xenna",
         "pandas",
         "transformers",
+        "packaging",
+        "cudf-cu12",
+        "cudf-streaming-cu12",
+        "pylibcugraph-cu12",
+        "pylibraft-cu12",
+        "rapidsmpf-cu12",
+        "cupy-cuda12x",
+        "rmm-cu12",
     ):
         try:
             versions[name] = importlib.metadata.version(name)
@@ -328,7 +336,7 @@ class Snapshot:
             raise ContractError(msg)
         parent = parents[0]
         parent_metadata = self.store.verify(parent)["metadata"]
-        from .boundaries import PUBLICATION_SCHEMA_VERSION
+        from .boundaries import ORIGIN_FIELDS, PUBLICATION_SCHEMA_VERSION
 
         if parent_metadata.get("publication_schema_version") != PUBLICATION_SCHEMA_VERSION:
             msg = "Tokenization requires a text parent validated under the current publication gates"
@@ -359,7 +367,7 @@ class Snapshot:
         key_fields = [
             "trace_record_id",
             *sorted(PROTECTED_COLUMNS - {"trace_record_id"}),
-            "trace_source_locator",
+            *sorted(ORIGIN_FIELDS),
             "data_types",
             "language",
             "domain_id",

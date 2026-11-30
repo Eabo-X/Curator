@@ -36,6 +36,9 @@ CHECKS = {
     ],
     "cleaning": [
         "contract_and_lineage",
+        "native_rule_thresholds_and_scopes",
+        "complete_rule_rejection_evidence",
+        "empty_outputs_and_signal_reset",
         "single_change_ablation",
         "source_language_length_controls",
         "paired_proxy",

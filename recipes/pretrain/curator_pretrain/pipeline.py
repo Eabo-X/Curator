@@ -16,7 +16,13 @@ from .extensions import ACTIVE_SLOTS, resolve_extensions
 from .fragments import FragmentContext, adopt_fragments
 from .inputs import resolve_l0_inputs, resolve_l1_inputs
 from .profiles import common_policy, source_profile
-from .source_adapter import cleaned_level, nonempty_text, source_inventory
+from .source_adapter import (
+    cleaned_level,
+    nonempty_text,
+    require_normalization_partition,
+    require_normalized_output,
+    source_inventory,
+)
 from .tracking import TrackedRun
 
 if TYPE_CHECKING:
@@ -102,6 +108,18 @@ class MainPipeline(TrackedRun):
         )
 
     def run(self, until: str = "clean") -> dict[str, Any]:
+        from .preflight import preflight
+
+        report = preflight(
+            self.config,
+            until=until,
+            input_artifacts=[ref.artifact_id for ref in self.l1_refs],
+            raw_artifacts=[ref.artifact_id for ref in self.l0_refs],
+        )
+        self.store.event(self.run_id, "preflight_checked", report=report)
+        if report["errors"]:
+            msg = "Preflight blocked before execution: " + "; ".join(report["errors"])
+            raise ContractError(msg)
         return super().run(until)
 
     def _executor(self) -> BaseExecutor:
@@ -198,6 +216,10 @@ class MainPipeline(TrackedRun):
         provenance = self.store.verify(raw)["metadata"]
         root = self.store.root / raw.relative_path
         profile = source_profile(self.config, source["source_id"])
+        require_normalization_partition(
+            sum(item["bytes"] for item in provenance["files"]),
+            profile["policy"]["normalize"]["target_partition_bytes"],
+        )
         files = {
             str((root / "raw" / f"{item['file_order']:06d}-{item['name']}").resolve()): raw.artifact_id
             for item in provenance["files"]
@@ -237,10 +259,12 @@ class MainPipeline(TrackedRun):
             if total > self.max_records:
                 msg = "Source exceeds the current coordinator record bound; distributed tracking joins are pending"
                 raise ContractError(msg)
+            require_normalized_output(total, snapshot.counts["data"], source.get("text_field", "text"))
             return {
                 "level": "L1",
                 "normalization_status": "completed",
                 "source_id": source["source_id"],
+                "normalization_order_status": "pending",
                 "input_records": total,
                 "error_records": snapshot.counts["errors"],
                 "eligible_for_training": False,
@@ -255,19 +279,63 @@ class MainPipeline(TrackedRun):
         }
         parameters["processing_profile"] = profile
         mapped = self._execute("nemo_normalize:" + source["source_id"], parameters, (raw,), apply)
-        if profile["policy"]["normalize"]["dedup_mode"] == "none":
-            return mapped
-        marked = self._exact(mapped, "normalize_local_exact:" + source["source_id"])
-        return self._select(
-            "normalize_local_select:" + source["source_id"],
-            marked,
-            {"processing_profile": profile},
-            {
-                "source_id": source["source_id"],
-                "processing_profile": profile,
-                "source_local_exact_status": "completed",
-            },
-            reason_field="trace_selection_reason",
+        selected = mapped
+        if profile["policy"]["normalize"]["dedup_mode"] == "exact":
+            marked = self._exact(mapped, "normalize_local_exact:" + source["source_id"])
+            selected = self._select(
+                "normalize_local_select:" + source["source_id"],
+                marked,
+                {"processing_profile": profile},
+                {
+                    "source_id": source["source_id"],
+                    "processing_profile": profile,
+                    "source_local_exact_status": "completed",
+                    "normalization_order_status": "pending",
+                },
+                reason_field="trace_selection_reason",
+            )
+        return self._normalize_order(source, selected)
+
+    def _normalize_order(self, source: dict[str, Any], parent: ArtifactRef) -> ArtifactRef:
+        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+        from nemo_curator.tasks import FileGroupTask
+
+        from .curator_stages import MarinNormalizationOrderStage
+
+        metadata = self.store.verify(parent)["metadata"]
+
+        def apply(snapshot: Snapshot) -> dict[str, Any]:
+            files = [str(path) for path in sorted((self.store.root / parent.relative_path / "data").glob("*.parquet"))]
+            task = FileGroupTask(
+                dataset_name="marin_normalized_source",
+                data=files,
+                _metadata={
+                    "project_partition_id": digest({"input": parent.artifact_id, "operation": "normalization_order"}),
+                    "project_input_artifact_id": parent.artifact_id,
+                },
+            )
+            self._run_tasks(
+                snapshot,
+                [task],
+                [
+                    ParquetReaderStage(allow_empty=True),
+                    MarinNormalizationOrderStage(),
+                    self._writer(snapshot, parent.artifact_id),
+                ],
+            )
+            return {
+                **metadata,
+                "processing_role": "normalization_order",
+                "normalization_parent_artifact_id": parent.artifact_id,
+                "normalization_order_status": "completed",
+                "selection_status": "completed",
+            }
+
+        return self._execute(
+            "nemo_normalization_order:" + source["source_id"],
+            {"order_by": ["id", "trace_record_id"], "normalized_partitions": 1},
+            (parent,),
+            apply,
         )
 
     def _map(
@@ -293,6 +361,9 @@ class MainPipeline(TrackedRun):
                 "normalization_status": "completed",
                 "eligible_for_training": False,
                 "decontamination_status": "eval_pending",
+                "processing_role": "record_map",
+                "map_parent_artifact_id": parent.artifact_id,
+                "selection_status": "pending",
             }
 
         return self._execute(name, parameters, (parent,), apply)
@@ -301,7 +372,7 @@ class MainPipeline(TrackedRun):
         from nemo_curator.stages.text.filters.score_filter import Score
         from nemo_curator.stages.text.modifiers.modifier import Modify
 
-        from .curator_stages import KEEP_FIELD
+        from .curator_stages import KEEP_FIELD, ClearRuleSignals
         from .dedup import content_id
 
         cleaner = self.components["cleaner"][0]
@@ -318,6 +389,7 @@ class MainPipeline(TrackedRun):
             "nemo_clean_transform:" + namespace,
             parent,
             [
+                ClearRuleSignals(),
                 *cleaner.build(),
                 Score(
                     score_fn=[content_id, content_id],
@@ -343,23 +415,40 @@ class MainPipeline(TrackedRun):
                 ],
                 {"component": component.describe()},
             )
+        rules = self.components["rules"]
+        if rules:
+            changed = self._map(
+                "nemo_clean_rules:" + namespace, changed, rules[0].build(), {"component": rules[0].describe()}
+            )
+            from .rules import DECISION_FIELD, decision_keep, decision_reason
+
+            mark_stages = [
+                Score(
+                    score_fn=[decision_keep, decision_reason],
+                    text_field=[DECISION_FIELD, DECISION_FIELD],
+                    score_field=[KEEP_FIELD, "trace_selection_reason"],
+                )
+            ]
+        else:
+            mark_stages = [Modify(modifier_fn=nonempty_text, input_fields="text", output_fields=KEEP_FIELD)]
+        policy = {"rule": "nonempty_text", "rules": rules[0].describe() if rules else None}
         marked = self._map(
             "nemo_clean_mark:" + namespace,
             changed,
-            [
-                Modify(modifier_fn=nonempty_text, input_fields="text", output_fields=KEEP_FIELD),
-            ],
-            {"rule": "nonempty_text"},
+            mark_stages,
+            policy,
         )
         return self._select(
             "nemo_clean_select:" + namespace,
             marked,
-            {"rule": "nonempty_text"},
+            policy,
             {
                 "source_id": source["source_id"],
                 "deduplication_status": "not_run",
                 "decontamination_status": "eval_pending",
+                "rule_policy": policy,
             },
+            reason_field="trace_selection_reason" if rules else None,
         )
 
     def _select(  # noqa: PLR0913
@@ -414,6 +503,7 @@ class MainPipeline(TrackedRun):
                 "level": output_level,
                 "normalization_status": "completed",
                 "eligible_for_training": False,
+                "selection_status": "completed",
                 **metadata,
             }
 
@@ -460,7 +550,13 @@ class MainPipeline(TrackedRun):
                     }
                 )
             self._join_detection(snapshot, parent, attributes)
-            return {"level": "L1", "normalization_status": "completed", "eligible_for_training": False}
+            return {
+                "level": "L1",
+                "normalization_status": "completed",
+                "eligible_for_training": False,
+                "processing_role": "exact_detection",
+                "selection_status": "pending",
+            }
 
         return self._execute(
             namespace,
@@ -523,6 +619,7 @@ class MainPipeline(TrackedRun):
                 "deduplication_status": "completed",
                 "dedup_reference_pool_artifact_id": reference.artifact_id,
                 "processing_role": "dedup_detection",
+                "selection_status": "pending",
                 "decontamination_status": "eval_pending",
                 "eligible_for_training": False,
             }
@@ -598,6 +695,7 @@ class MainPipeline(TrackedRun):
                 "deduplication_status": "completed",
                 "decontamination_status": "detected",
                 "processing_role": "decontamination_detection",
+                "selection_status": "pending",
                 "eligible_for_training": False,
                 "evaluation_manifest_sha256": evaluation["manifest_sha256"],
                 "eval_catalog_sha256": evaluation["catalog_sha256"],

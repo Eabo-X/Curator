@@ -24,10 +24,14 @@ class MinHashParams:
     num_perms: int = 286
     num_bands: int = 26
     seed: int = 42
-    text_cap_chars: int = 500_000
+    text_cap_chars: int | None = 500_000
 
     def __post_init__(self) -> None:
-        if any(not isinstance(value, int) or isinstance(value, bool) for value in self.__dict__.values()):
+        if any(
+            not isinstance(value, int) or isinstance(value, bool)
+            for name, value in self.__dict__.items()
+            if name != "text_cap_chars" or value is not None
+        ):
             msg = "Native MinHash parameters must be integers"
             raise ContractError(msg)
         if (
@@ -35,7 +39,7 @@ class MinHashParams:
             or self.num_perms < 1
             or self.num_bands < 1
             or self.num_perms % self.num_bands
-            or self.text_cap_chars < 1
+            or (self.text_cap_chars is not None and self.text_cap_chars < 1)
             or not 0 <= self.seed < 2**64
         ):
             msg = "Invalid character MinHash parameters"
@@ -78,6 +82,12 @@ def mark_exact(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _check_native(dupekit: ModuleType) -> None:
     """Known outputs from the pinned Marin tests detect incompatible native wheels."""
+    probes = [b"", b"ascii shingle", "naïve 中文".encode(), b"\x00\xff", b"long shingle " * 64]
+    if list(dupekit.hash_xxh3_64_batch(probes)) != [xxhash.xxh3_64_intdigest(value) for value in probes] or any(
+        dupekit.hash_xxh3_128(value) != xxhash.xxh3_128_intdigest(value) for value in probes
+    ):
+        msg = "XXH3 adapters differ from Marin's native 64/128-bit hashing"
+        raise ContractError(msg)
     vectors = ["ascii text for minhash", "naïve café text", "tiny", ""]
     expected = [
         [141685336939587008, 1496994699323061486, 1651319965729644324, 683409266644494111],
@@ -160,8 +170,10 @@ def minhash_attributes(rows: list[dict[str, Any]], params: MinHashParams) -> lis
             "trace_record_id": row["trace_record_id"],
             "minhash_signature_uint64": [str(value) for value in (signature or [])],
             "lsh_buckets_uint64": [str(value) for value in (buckets or [])],
-            "text_truncated": len(row["text"]) > params.text_cap_chars,
-            "compared_prefix_chars": min(len(row["text"]), params.text_cap_chars),
+            "text_truncated": params.text_cap_chars is not None and len(row["text"]) > params.text_cap_chars,
+            "compared_prefix_chars": min(len(row["text"]), params.text_cap_chars)
+            if params.text_cap_chars is not None
+            else len(row["text"]),
         }
         for row, signature, buckets in zip(
             rows, result["signature"].to_pylist(), result["buckets"].to_pylist(), strict=True
