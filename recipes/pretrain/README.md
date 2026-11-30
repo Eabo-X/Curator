@@ -650,7 +650,7 @@ NeMo 原生 `DocumentBatch`、文本 Reader/Writer 和去重算法没有项目�
 
 去污以 13 个 whitespace words、双换行段、0.5 overlap、普通分支至少 2 个不同特征为基线。短整条记录、单特征及整条 fallback 由完整 pinned 内核处理。污染标记来自致因命中集合，不能仅用 max overlap。公共特征使用文档频率 DF，在一篇文档内计一次，并同时从 overlap 分子、分母中排除。生产参考 Bloom 容量是 50000000 个特征、单特征 FPR 为 1e-9，不能误用辅助函数的 1000000 默认值。
 
-输出保留全部命中正文、逐条决定、公共特征证据和 hash→target/eval ID 的 Parquet 索引；不是只保留每 shard 8 条样例。每条必需 eval 还必须产生可匹配特征并能自匹配，否则停止并要求修正提取策略。Bloom 缓存也用 Parquet binary 列保存。Literal 共享片段、误报/漏报与真实注入审计仍属验收内容，Bloom 结果不代替这些检查。
+输出保留全部命中正文、逐条决定、公共特征证据和 hash→target/eval ID 的 Parquet 索引；不是只保留每 shard 8 条样例。Eval Manifest 2.2 用 `reference_id` 区分 Marin 的验收模式：LMH 检查必需任务加载、真实非空 leaf 数与行数；AA 等强制套件逐条检查特征和自匹配。不能把 LMH 的“必需加载”误解成全部记录必须 self-match，也不能用 LMH 身份放松其他套件。无特征的 LMH 原记录仍保留。字段及版本迁移见 [Eval 说明](EVAL_BENCH.md)。Bloom 缓存也用 Parquet binary 列保存。Literal 共享片段、误报/漏报与真实注入审计仍属验收内容，Bloom 结果不代替这些检查。
 
 ### Marin Dedup：误删和漏检的反面案例
 

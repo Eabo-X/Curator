@@ -80,7 +80,7 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
     _freeze_coverage_reports(manifest, folder / "sealed-coverage")
     bloom = dupekit.Bloom(policy["estimated_feature_count"], policy["false_positive_rate"])
     features = 0
-    requirements = {target["target_id"]: target["requirement"] for target in manifest["targets"]}
+    reference_policies = manifest["reference_validation_policies"]
     for index, entry in enumerate(manifest["files"]):
         path = Path(manifest["manifest_directory"]) / entry["path"]
         if file_sha256(path) != entry["sha256"]:
@@ -98,7 +98,10 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
             stages=[
                 ParquetReaderStage(fields=[entry["text_field"], entry["record_id_field"]]),
                 EvalFeatureStage(
-                    entry={**entry, "require_self_match": requirements[entry["target_id"]] == "required"},
+                    entry={
+                        **entry,
+                        "require_self_match": reference_policies[entry["reference_id"]]["require_self_match"],
+                    },
                     policy=policy,
                 ),
                 ParquetWriter(path=str(folder / f"index-{index:06d}"), mode="error"),

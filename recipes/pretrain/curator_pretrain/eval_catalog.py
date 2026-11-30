@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from copy import deepcopy
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +17,17 @@ import pyarrow.parquet as pq
 from .contracts import MARIN_COMMIT, ContractError, EvalPendingError, digest, file_sha256
 
 DEFAULT_CATALOG = Path(__file__).resolve().parents[1] / "configs" / "decontamination-union-catalog.json"
-EVAL_MANIFEST_VERSION = "2.1"
+EVAL_MANIFEST_VERSION = "2.2"
+MARIN_LMH_COMMIT = "d5e3391f22cde186c827674d5c3ec7c5f4fe0cab"
 ACCEPTANCE_POLICY = "marin_required_and_best_effort_v1"
+
+
+@lru_cache(maxsize=1)
+def _pinned_lmh_references() -> frozenset[str]:
+    baseline = json.loads(DEFAULT_CATALOG.read_text(encoding="utf-8"))
+    return frozenset(
+        item["reference_id"] for item in baseline["marin_reference_inventory"] if item["suite"] == "LM-Eval Harness"
+    )
 
 
 def target_requirements(catalog: dict[str, Any]) -> dict[str, str]:
@@ -44,6 +56,30 @@ def target_scope(catalog: dict[str, Any], target: dict[str, Any]) -> str | list[
     return [
         {"reference_id": reference["reference_id"], "scope": reference["scope"]} for reference in required or related
     ] or target["scope"]
+
+
+def reference_policy(catalog: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """Loading requirements and record self-match are separate Marin gates."""
+    identity, reference_id = entry.get("target_id"), entry.get("reference_id")
+    if not isinstance(reference_id, str) or not reference_id:
+        msg = "Every evaluation file needs a nonempty reference_id"
+        raise ContractError(msg)
+    references = {item["reference_id"]: item for item in catalog["marin_reference_inventory"]}
+    reference = references.get(reference_id)
+    if reference is None:
+        target = next((item for item in catalog["union_targets"] if item["id"] == identity), {})
+        if not target.get("requested_by_project") or reference_id != f"project:{identity}":
+            msg = "Eval files need a pinned reference_id for their target, or project:<target_id> for a requested addition"
+            raise ContractError(msg)
+        return {"mode": "marin_required_suite", "require_self_match": True}
+    if reference["union_target_id"] != identity:
+        msg = "Evaluation reference_id belongs to a different union target"
+        raise ContractError(msg)
+    lmh = reference["suite"] == "LM-Eval Harness"
+    if lmh and reference_id not in _pinned_lmh_references():
+        msg = "Only pinned Marin LMH references use the LMH gate; new project references use the required-suite gate"
+        raise ContractError(msg)
+    return {"mode": "marin_lmh" if lmh else "marin_required_suite", "require_self_match": not lmh}
 
 
 def load_catalog(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
@@ -148,6 +184,7 @@ def manifest_template(path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
 
 
 def _inside(root: Path, entry: dict[str, Any]) -> Path:
+    root = root.resolve(strict=True)
     if not isinstance(entry, dict):
         msg = "An eval file or coverage report reference must be an object"
         raise ContractError(msg)
@@ -223,12 +260,61 @@ def _validated_targets(manifest: dict[str, Any], catalog: dict[str, Any], root: 
     return by_id
 
 
+@dataclass
+class _FileInventory:
+    seen_files: set[tuple[str, str]]
+    seen_records: dict[str, set[str]]
+
+
+def _record_columns(entry: dict[str, Any], parquet: pq.ParquetFile, *, lmh: bool) -> list[str]:
+    columns = [entry["text_field"], entry["record_id_field"]]
+    if "require_self_match" in entry:
+        msg = "Eval self-match policy is derived from reference_id, not a contributor override"
+        raise ContractError(msg)
+    if lmh:
+        leaf_field = entry.get("leaf_task_field")
+        if (
+            not isinstance(leaf_field, str)
+            or not leaf_field
+            or leaf_field in columns
+            or leaf_field not in parquet.schema_arrow.names
+            or entry.get("task_loader_commit") != MARIN_LMH_COMMIT
+        ):
+            msg = "LMH eval files need the pinned task_loader_commit and an actual leaf_task_field"
+            raise ContractError(msg)
+        columns.append(leaf_field)
+    return columns
+
+
+def _validate_rows(
+    parquet: pq.ParquetFile, entry: dict[str, Any], seen_records: set[str], leaf_counts: Counter[str] | None
+) -> None:
+    columns = _record_columns(entry, parquet, lmh=leaf_counts is not None)
+    for batch in parquet.iter_batches(columns=columns):
+        for row in batch.to_pylist():
+            text, record_id = row[entry["text_field"]], row[entry["record_id_field"]]
+            if not isinstance(text, str) or not text.strip() or not isinstance(record_id, str) or not record_id:
+                msg = "Evaluation text and record ID must be nonempty strings"
+                raise ContractError(msg)
+            if record_id in seen_records:
+                msg = "Evaluation record IDs must be unique within each union target"
+                raise ContractError(msg)
+            seen_records.add(record_id)
+            if leaf_counts is not None:
+                leaf = row[entry["leaf_task_field"]]
+                if not isinstance(leaf, str) or not leaf:
+                    msg = "Every LMH record needs its actual nonempty leaf task"
+                    raise ContractError(msg)
+                leaf_counts[leaf] += 1
+
+
 def _validated_file(
     entry: dict[str, Any],
     root: Path,
     required: set[str],
-    seen_files: set[tuple[str, str]],
-    seen_records: dict[str, set[str]],
+    inventory: _FileInventory,
+    *,
+    lmh_leaf_counts: Counter[str] | None = None,
 ) -> tuple[str, int]:
     if not isinstance(entry, dict):
         msg = "Evaluation file entries must be objects"
@@ -239,10 +325,10 @@ def _validated_file(
         raise ContractError(msg)
     payload = _inside(root, entry)
     key = identity, str(payload)
-    if key in seen_files:
+    if key in inventory.seen_files:
         msg = "One evaluation file cannot be counted twice for the same target"
         raise ContractError(msg)
-    seen_files.add(key)
+    inventory.seen_files.add(key)
     if payload.suffix != ".parquet" or not all(
         isinstance(entry.get(field), str) and entry[field]
         for field in ("dataset_id", "revision", "split", "extraction_policy_version", "text_field", "record_id_field")
@@ -253,17 +339,52 @@ def _validated_file(
     if not _count(entry.get("record_count")) or parquet.metadata.num_rows != entry["record_count"]:
         msg = "Evaluation Parquet row count differs from the declared positive record count"
         raise ContractError(msg)
-    for batch in parquet.iter_batches(columns=[entry["text_field"], entry["record_id_field"]]):
-        for row in batch.to_pylist():
-            text, record_id = row[entry["text_field"]], row[entry["record_id_field"]]
-            if not isinstance(text, str) or not text.strip() or not isinstance(record_id, str) or not record_id:
-                msg = "Evaluation text and record ID must be nonempty strings"
-                raise ContractError(msg)
-            if record_id in seen_records[identity]:
-                msg = "Evaluation record IDs must be unique within each union target"
-                raise ContractError(msg)
-            seen_records[identity].add(record_id)
+    _validate_rows(parquet, entry, inventory.seen_records[identity], lmh_leaf_counts)
     return identity, entry["record_count"]
+
+
+def _validate_inventory(
+    manifest: dict[str, Any], catalog: dict[str, Any], root: Path, by_id: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Use actual Parquet rows for both initial and frozen reference gates."""
+    files = manifest.get("files", [])
+    if not isinstance(files, list) or not files:
+        msg = "A sealed evaluation union requires actual Parquet files"
+        raise ContractError(msg)
+    counts = dict.fromkeys(by_id, 0)
+    inventory = _FileInventory(set(), {identity: set() for identity in by_id})
+    reference_counts: Counter[str] = Counter()
+    leaves: dict[str, Counter[str]] = {}
+    policies = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            msg = "Evaluation file entries must be objects"
+            raise ContractError(msg)
+        policy = reference_policy(catalog, entry)
+        reference_id = entry["reference_id"]
+        policies[reference_id] = policy
+        leaf_counts = leaves.setdefault(reference_id, Counter()) if policy["mode"] == "marin_lmh" else None
+        identity, count = _validated_file(entry, root, set(by_id), inventory, lmh_leaf_counts=leaf_counts)
+        counts[identity] += count
+        reference_counts[reference_id] += count
+    if any(counts[identity] != by_id[identity]["expected_records"] for identity in by_id):
+        msg = "Evaluation files do not cover the complete expected record inventory of every target"
+        raise ContractError(msg)
+    for reference in catalog["marin_reference_inventory"]:
+        reference_id = reference["reference_id"]
+        actual = reference_counts[reference_id]
+        required = reference.get("marin_required") is not False
+        if required and actual == 0:
+            msg = f"Required Marin reference did not load any records: {reference_id}"
+            raise ContractError(msg)
+        if reference["suite"] == "LM-Eval Harness":
+            if required and len(leaves.get(reference_id, {})) != reference["expected_leaf_tasks"]:
+                msg = f"Required LMH reference has the wrong number of nonempty leaf tasks: {reference_id}"
+                raise ContractError(msg)
+        elif required and actual != reference["record_count"]:
+            msg = f"Required suite reference does not cover its pinned record count: {reference_id}"
+            raise ContractError(msg)
+    return policies
 
 
 def check_eval_manifest(manifest_path: str | None, catalog_path: Path = DEFAULT_CATALOG) -> dict[str, Any]:
@@ -287,24 +408,13 @@ def check_eval_manifest(manifest_path: str | None, catalog_path: Path = DEFAULT_
         msg = "A sealed eval manifest must pin this union catalog, suite and revision"
         raise ContractError(msg)
     by_id = _validated_targets(manifest, catalog, path.parent)
-    files = manifest.get("files", [])
-    if not isinstance(files, list) or not files:
-        msg = "A sealed evaluation union requires actual Parquet files"
-        raise ContractError(msg)
-    counts = dict.fromkeys(required, 0)
-    seen_files: set[tuple[str, str]] = set()
-    seen_records: dict[str, set[str]] = {identity: set() for identity in required}
-    for entry in files:
-        identity, count = _validated_file(entry, path.parent, set(required), seen_files, seen_records)
-        counts[identity] += count
-    if any(counts[identity] != by_id[identity]["expected_records"] for identity in required):
-        msg = "Evaluation files do not cover the complete expected record inventory of every target"
-        raise ContractError(msg)
+    policies = _validate_inventory(manifest, catalog, path.parent, by_id)
     return {
         **manifest,
         "manifest_sha256": file_sha256(path),
         "manifest_directory": str(path.parent),
         "catalog_target_count": len(required),
+        "reference_validation_policies": policies,
     }
 
 
@@ -341,14 +451,8 @@ def verify_frozen_eval(evaluation: object, proof_root: Path, frozen_files: dict[
         report["path"] = f"eval-index/sealed-coverage/{report['sha256']}.json"
     for entry in local["files"]:
         entry["path"] = f"eval-index/sealed-inputs/{entry['sha256']}.parquet"
-    required = {item["id"]: item for item in catalog["union_targets"] if item.get("required_in_union", False)}
     by_id = _validated_targets(local, catalog, proof_root)
-    counts = dict.fromkeys(required, 0)
-    seen_files: set[tuple[str, str]] = set()
-    seen_records: dict[str, set[str]] = {identity: set() for identity in required}
-    for entry in local["files"]:
-        identity, count = _validated_file(entry, proof_root, set(required), seen_files, seen_records)
-        counts[identity] += count
-    if any(counts[identity] != by_id[identity]["expected_records"] for identity in required):
-        msg = "Frozen evaluation evidence omits required records"
+    policies = _validate_inventory(local, catalog, proof_root, by_id)
+    if evaluation.get("reference_validation_policies") != policies:
+        msg = "Frozen evaluation reference gates differ from the consumed policy"
         raise ContractError(msg)

@@ -161,7 +161,7 @@ DF 输入是本轮去全局重复前的固定比较快照；文件清单、样�
 | --- | --- |
 | `eval_catalog` | 联合目录 JSON 路径；`null` 使用随 recipe 发布的 379 项联合目录。它只定义覆盖义务，不包含实际题目。 |
 | `eval_manifest` | 实际评测文件封存清单路径；缺失时为 `null`，正式 decontam 不执行。 |
-| manifest `schema_version / kind / status` | 当前 `2.1 / decontamination_eval_manifest / sealed`；模板固定为 draft，填写模板不自动成为 sealed。 |
+| manifest `schema_version / kind / status` | 当前 `2.2 / decontamination_eval_manifest / sealed`；模板固定为 draft，填写模板不自动成为 sealed。2.1 的文件需补齐来源绑定并发布新 manifest，不原地改写冻结版本。 |
 | `eval_suite_id / revision / catalog_sha256` | 实际评测集合身份、版本及被覆盖目录的 SHA-256。更换目录需重新核对完整材料。 |
 | `targets[].target_id / scope_sha256` | 目录目标身份及该完整目录项的内容指纹；379 项均恰好出现一次，包括 best-effort 失败项，不能从 manifest 消失。 |
 | `requirement / required_scope` | 从项目明确要求与固定 Marin 引用推导，前者为 `required/best_effort`，后者为实际须覆盖的范围。项目完整要求优先；纯 Marin 混合项只把上游 required 引用列为必需，例如 TruthfulQA 的 Micro210 固定 10 题，不把可失败的完整任务变成硬门槛。 |
@@ -170,11 +170,15 @@ DF 输入是本轮去全局重复前的固定比较快照；文件清单、样�
 | `scope_details` | 非空结构化范围说明：实际 dataset、split、叶任务/题型、语言、长度、生成 seed/版本等，按任务适用字段填写。 |
 | `coverage_report.path / sha256` | 覆盖或实际失败报告及其 SHA-256，路径相对 manifest 目录。含相同 `target_id/scope_sha256/expected_records` 与 `scope_details_sha256=digest(scope_details)`；完成项为 `status=scope_reviewed`，尽力失败为 `status=unavailable_best_effort` 且含一致 `failure_reason`。digest 为规范 JSON 的 SHA-256。程序验证声明和计数，任务范围/失败真实性仍需证据审查。 |
 | `files[].target_id / path / sha256` | 文件所属目标、实际 Parquet 相对路径及原始文件 SHA-256，不能越出 manifest 目录或重复计算同目标的一个文件。 |
+| `files[].reference_id` | 此文件对应的固定 Marin 引用 ID，例如 `lmh:hellaswag`；新增项目材料用 `project:<target_id>`。一个文件只绑定一个参考项，多个文件可组成一个参考项；所有 Marin 必需引用均须由实际文件覆盖。该身份决定验收模式，不能手填 `require_self_match` 覆盖。 |
+| `files[].leaf_task_field / task_loader_commit` | LMH 文件的真实 leaf task 列名，以及 Marin lock 所固定的 harness commit `d5e3391f22cde186c827674d5c3ec7c5f4fe0cab`。每行 leaf 非空，跨文件汇总实际 leaf 数；必需 group 必须匹配目录的 `expected_leaf_tasks`。其他套件不使用这两个字段。 |
 | `files[].dataset_id / revision / split` | 真实数据集身份、固定版本及 split，必须填写。不能从目录名称猜测。 |
 | `files[].extraction_policy_version` | 选择题目、选项、答案、上下文等待匹配字段的提取策略版本。变更提取范围需重建索引。 |
 | `files[].text_field / record_id_field / record_count` | 实际正文列、稳定 eval ID 列及 Parquet 真实行数。正文、ID 非空；同一目标内 ID 唯一，各文件总行数须等于完整 expected_records。 |
 
 项目的 34 项具名要求、7 类留出集与 Marin 参考联合为 **379 个目录目标（268 个必需、111 个纯 best-effort）**。`eval-catalog` 查看义务，`eval-template --output ...` 只生成仓库外的 draft，`eval-check --manifest ...` 验证材料完整性。检查通过仍不是模型评测或训练准入通过。实际去污会封存使用的 Parquet 字节，并保留全部证据索引；缺少实际材料时不替换成样例 benchmark。
+
+Marin 的 LMH gate 检查加载成功、正确的非空 leaf 数和实际行数，不逐条要求 self-match。AA、Uncheatable、固定补充套件及新增 `project:` 必需套件采用逐记录特征/self-match 检查。LMH 无特征记录仍保留在原件和覆盖清单中，不能删掉它们后虚报完整范围。不同参考项的 eval ID 使用稳定来源命名空间，同一题目的关联另存映射，避免同目标内 ID 冲突。
 
 ## L3 正文 → L3 Tokenized：训练分词时机
 

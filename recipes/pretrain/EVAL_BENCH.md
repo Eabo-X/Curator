@@ -55,7 +55,11 @@
 4. 对完整 379 项建立 scope details、预期记录数、coverage report 与 SHA-256，物化 `eval-template` 生成的 manifest。379 项都须显式交代；268 个必需目标完整覆盖，111 个纯 best-effort 完成下载或保存实际失败证据后，才可 sealed 并通过 `eval-check`。
 5. 将实际 sealed manifest 路径填入工作配置的 `eval_manifest`；主线再执行去污并提交 L2。部分下载、下载目录、catalog 或未封存 manifest 都不能绕过此门槛。
 
-Eval Manifest 使用 `schema_version=2.1`。每项的 `requirement` 为 `required/best_effort`；完成材料用 `coverage=complete`、正数 `expected_records` 与 `scope_reviewed` 报告。只有纯 best-effort 可使用 `coverage=unavailable_best_effort`、`expected_records=0`、真实 `failure_reason` 和同状态的失败报告；`pending`、必需项失败、无证据跳过均不通过。`required_scope` 由目录自动推导，不得收窄。TruthfulQA 的 Marin 必需部分是 Micro210 固定 10 题，完整 LMH 子任务仍按 best-effort 另行交代；项目明确要求完整的任务继续保护完整范围。
+Eval Manifest 使用 `schema_version=2.2`。每项的 `requirement` 为 `required/best_effort`；完成材料用 `coverage=complete`、正数 `expected_records` 与 `scope_reviewed` 报告。只有纯 best-effort 可使用 `coverage=unavailable_best_effort`、`expected_records=0`、真实 `failure_reason` 和同状态的失败报告；`pending`、必需项失败、无证据跳过均不通过。`required_scope` 由目录自动推导，不得收窄。TruthfulQA 的 Marin 必需部分是 Micro210 固定 10 题，完整 LMH 子任务仍按 best-effort 另行交代；项目明确要求完整的任务继续保护完整范围。
+
+**必需加载与逐条 self-match 是两种门槛。** 每个文件绑定一个 `reference_id`：固定目录中的 `lmh:...` 使用 Marin LMH gate，检查必需任务实际加载、正确 leaf 数和每个 leaf 非空；它不要求每条 LMH 文本都产生特征。AA、Uncheatable、固定补充套件及新增 `project:<target_id>` 必需套件使用逐记录特征/self-match gate，并核对上游固定记录数。一个 union target 可以包含不同模式的文件，模式由参考身份推导，贡献者不能手填布尔值绕过。
+
+LMH 文件还需填真实的 `leaf_task_field` 和固定 `task_loader_commit`，定义见 [参数表](PARAMETERS.md#eval-联合清单与材料封存)。每条原始记录都保留；无特征的 LMH 行是索引诊断，不能冒充加载失败，也不能通过删行凑出“全通过”。必需参考项缺文件、空 leaf、错误 leaf 数、强制套件缺记录仍拒绝封存。2.1 升级需要重新登记来源并发布新 manifest；冻结后的 L2 复查使用相同 gate。
 
 公开任务仍需解决用户明确指定的变体和版本；七类自建 holdout 的位置、RULER/NoLiMa 的 seed/实例以及受限数据访问未齐时保留具体 pending 状态，不随机挑选实例填满目录。
 

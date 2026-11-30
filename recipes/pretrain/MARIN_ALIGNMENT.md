@@ -23,7 +23,7 @@
 | Bloom | capacity=50000000，单特征目标 FPR=1e-9 | 与 reference recipe 对照；不是文档级误删保证。缓存、命中索引、原件及决定都保留。 |
 | 公共特征 DF | 源内前5000行、比例0.005、min DF5；跨源每源前1000000行、min DF50、至少3源 | 已去掉本项目原有的内容 ID 重新排序，按冻结 normalized 分片/行前缀取样；每文档只计一次，公共特征在两端同时排除。真实跨框架对照必须使用相同分片清单、行序与来源范围。 |
 | Eval 验收 | required 必须完整；best-effort 允许实际加载失败并明确记录 | 已移除“379项都必须下载成功”的额外门槛。仍完整登记379项目录；结合项目明确的完整要求，当前为268必需、111纯 best-effort。必需项不可用 Micro210 代替；TruthfulQA 的纯 Marin 必需部分保留其固定10题范围。 |
-| 必需 eval 自匹配 | 每条必需 eval 产生可用特征，并能在原文 exact copy 下触发匹配 | 这是 Marin required-suite 检查，保留；不是本项目新发明的去污质量阈值。纯数字、过短记录需修正来源提取，不能静默记为已覆盖。 |
+| Eval 的两类验收 | LMH 必需任务加载成功、正确 leaf 数且非空；AA 等强制套件逐记录产生特征并自匹配 | 按 `_validate_best_effort_eval_manifest/required_task_failures` 与 `_validate_required_eval_manifest` 分开。2.2 文件用 `reference_id` 绑定模式；不能把 LMH 必需加载升级成逐条 self-match，也不能借 LMH 标记放松其他套件。 |
 
 ## 0.7.1 的 Reader 与吞吐复核
 
@@ -32,6 +32,10 @@ raw Parquet 改用 NeMo Reader 的 Arrow 批接口，按固定 Zephyr `iter_parq
 0.7.1 的增量验证包括 14 项 CPU 对照，以及真实 Linux 下 Reader、AttributeJoin、Filter、Modify、Writer 的混合保留、全保留、全排除、空输入交接；Pandas 列表元数据问题已复现并修正。另已通过真实 NeMo/Xenna 的 2 CPU、0 GPU 三阶段管线，验证三个文件分片（含空分片）的追踪 ID、完整三 channel、内容校验和数量守恒。这些证据仍不能替代 GPU 去重、多节点扩展或真实 L2 全流程验收。
 
 ## 哪些仍然不能标“完成”
+
+0.7.2 的准备数据审计发现旧入口将 target 的 `required` 直接用于逐记录 self-match，误把两种 Marin gate 合并。现按参考来源区分，LMH 的 leaf 数与行数从实际 Parquet 汇总；强制套件仍检查固定记录数和逐条 self-match。Eval Manifest 升至 2.2，旧冻结 manifest 不覆盖。此修正不改变 n-gram、DF、Bloom 或去重参数。
+
+新增 16 项 CPU 契约回归通过，包括完整合成 manifest 的首次/冻结复查、leaf/记录数、来源身份、best-effort 和旧 schema 拒绝；合成样例不是正式评测材料。另对 294 个已准备参考文件的 1,677,251 条真实记录做了诊断：22,170 条非自匹配记录均来自 LMH，已取得的强制套件没有这类失败。该诊断不代表完整 union 已封存，仍缺的来源和项目范围继续等待。
 
 基线提交 `cfe4313` 的源码方法、真实 Parquet 与提交契约本地回归为 **98/98 通过**；它们不包含真实 Ray/Xenna/GPU 运行。临时测试脚本、数据和环境缓存放在源码仓库外，按项目约定清理，不作为正式评测材料提交。
 
