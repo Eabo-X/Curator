@@ -1,6 +1,8 @@
 # L0–L2：Marin 最终对齐复查
 
-参考固定为 Marin **`e19b29901a8da95c5898d38973448ecf61509fa2`**，复查日期 2026-11-30。该提交是目前项目已经迁入并可核对的基准；不自动追随上游 main。L0–L4 等级、业务追踪 ID、完整排除记录及 Parquet 归档采用项目约定；L0–L2 的正文处理、匹配和判定采用此版本 Marin。参数定义见 [PARAMETERS.md](PARAMETERS.md)，层级边界见 [LAYERS.md](LAYERS.md)。
+参考固定为 Marin **`e19b29901a8da95c5898d38973448ecf61509fa2`**，复查日期 2026-11-30。该提交是目前项目已经迁入并可核对的基准；不自动追随上游 main。L0–L4 等级、业务追踪 ID、完整排除记录，以及 L0 原始格式/L1 起 Parquet 的存储边界采用项目约定；L0–L2 的正文处理、匹配和判定采用此版本 Marin。参数定义见 [PARAMETERS.md](PARAMETERS.md)，层级边界见 [LAYERS.md](LAYERS.md)。
+
+0.8.0 将 L0 封存与 normalize Reader 解耦：任何上游原格式都可原样封存，当前已接线的正文 Reader 是未压缩 JSONL/NDJSON 和 Parquet。L1 起的数据表仍统一 Parquet；旧 binary Parquet 包装不能自动视为上游原件。此次只改格式入口和来源定位验收，不修改固定 Marin profile、迁入内核或去重/去污超参数。
 
 **结论：当前有界入口的默认处理政策已按固定源码校正；正式 Linux/Ray/GPU 端到端对照尚未通过，不能宣称整条生产流程已经验收。** 下表区分源码/契约核对与真实运行证据。
 
@@ -8,7 +10,7 @@
 
 | 环节 | Marin 标准与当前默认值 | 复查结果及实现边界 |
 | --- | --- | --- |
-| L0 原件 | 来源版本、文件清单及原始字节保留；L0 是项目标签 | 原始 Parquet 按字节封存并保留 SHA-256。非 Parquet 的来源专用提取与可逆归档尚未接通，不把提取正文冒充原件。 |
+| L0 原件 | 来源版本、文件清单及原始字节保留；L0 是项目标签 | JSONL、WARC、Parquet、压缩包等按上游格式逐字节封存并保留 SHA-256。L1 起的数据表统一 Parquet；WARC/压缩包的 normalize Adapter 尚未接通，不影响先封存 L0。 |
 | 正文转换 | bytes 用 UTF-8 replacement 解码，其他值用 `str`；缺失/空白过滤 | 与 `normalize.py::_text_from_value/has_text` 对照。不得把非字符串统一当坏数据；结构化来源仍需正确的来源预处理。 |
 | 空白与内容 ID | Unicode 空白段最多保留原来的 128 字符，变化后重算 XXH3-128 | 与 `_make_whitespace_compactor/generate_id` 对照；`id/trace_content_hash` 绑定实际保存正文。NeMo `Modify/Score` 执行。 |
 | 全部无正文 | 非空来源全部因正文缺失/空白被过滤时失败 | 已修正原先允许提交空 L1 的差异。L0 和失败 attempt 的 rejected/errors 继续保留；真正零行输入不套用这一失败条件。 |

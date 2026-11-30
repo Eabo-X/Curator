@@ -20,6 +20,7 @@ from nemo_curator.tasks import DocumentBatch, FileGroupTask
 from .artifacts import RECORD_COLUMN_TYPES, table_from_rows, validate_tracing_columns
 from .contracts import PROTECTED_COLUMNS, ContractError
 from .fragments import FragmentContext, new_fragment_folder, seal_fragment
+from .raw_formats import require_normalization_reader
 from .source_adapter import limit_whitespace, normalize_records, read_raw_records
 
 if TYPE_CHECKING:
@@ -223,7 +224,7 @@ class SourceNormalizationReader(BaseFileReader):
         item = inventory[path]
         records = (
             self._parquet_records(path, item)
-            if path.suffix == ".parquet"
+            if require_normalization_reader(path) == "parquet"
             else read_raw_records(Path(self.raw_root), [item])
         )
         rows, excluded = normalize_records(

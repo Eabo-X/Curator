@@ -141,9 +141,6 @@ def _source_paths(source: dict[str, Any], folder: Path, physical_files: set[Path
             msg = "One physical input file is registered more than once"
             raise ContractError(msg)
         physical_files.add(resolved)
-        if resolved.suffix not in {".jsonl", ".parquet"}:
-            msg = "The bounded reader supports .jsonl and .parquet; use a Curator extraction adapter otherwise"
-            raise ContractError(msg)
         if check_files and not resolved.is_file():
             msg = f"Input is not a regular file: {resolved}"
             raise ContractError(msg)
@@ -159,12 +156,6 @@ def _source_metadata(source: dict[str, Any]) -> None:
         msg = "text_field must name a nonempty source column"
         raise ContractError(msg)
     assert_level("L0", source.get("data_types", ["other"]))
-
-
-def validate_main_sources(config: dict[str, Any]) -> None:
-    if any(Path(name).suffix != ".parquet" for source in config["sources"] for name in source["files"]):
-        msg = "The main pipeline accepts Parquet source shards only; convert external formats with a provenance-preserving adapter"
-        raise ContractError(msg)
 
 
 def _freeze_dependencies(config: dict[str, Any], folder: Path) -> None:

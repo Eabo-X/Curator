@@ -1,6 +1,8 @@
 # L0 → L2 的分片、资源与吞吐
 
-先运行 `python -m curator_pretrain scale-plan --config /absolute/path/main.json`，再运行对应停止点的 `preflight`。前者只读实际 Parquet footer，报告压缩体积、编码未压缩体积、行数、row group、现有文件任务数及扩展阻塞点；不启动作业，不授予复用或入池资格。`--footer-workers` 是同时读取 footer 的线程数，整数 1–32，默认 4。共享盘先从少量并发开始，按元数据延迟调整。待处理 footer 的 future 最多为 `2 × footer_workers`，不会一次提交所有文件。`--file-details` 是每来源按路径排序保留的文件明细数，范围 0–1000，默认 32；明细省略不影响全量行数、体积和最大 row-group 汇总。原配置的文件清单仍驻留内存，规划器不替代外部输入 manifest。
+先运行 `python -m curator_pretrain scale-plan --config /absolute/path/main.json`，再运行对应停止点的 `preflight`。前者统计所有原文件的物理字节数；Parquet 额外只读 footer，报告编码未压缩体积、行数和 row group。非 Parquet 不解码，其记录数、解码体积和 row group 指标为 `null`，不能当作零；JSONL 的记录预算由后续 `preflight` 有界扫描。格式适配阻塞项适用于 normalize 及之后，不阻止原格式 L0 封存。规划不启动作业，不授予复用或入池资格。
+
+`--footer-workers` 是并发文件元数据读取线程数，整数 1–32，默认 4。共享盘先从少量并发开始，按元数据延迟调整。待处理 future 最多为 `2 × footer_workers`，不会一次提交所有文件。`--file-details` 是每来源按路径排序保留的文件明细数，范围 0–1000，默认 32；明细省略不影响完整物理字节数或已知 Parquet 指标的汇总。原配置的文件清单仍驻留内存，规划器不替代外部输入 manifest。
 
 **当前主线仍是有总量保护的集成路线。** 默认 `max_records=5000`、硬上限 100000、`max_input_bytes=67108864`；Marin 需要多个 normalized 分区时仍停止。不是把这些上限调大，就已经获得分布式去重、全局排序和验收 join。不要对大语料逐文件运行独立 dedup 后拼接成 L2。
 
@@ -18,7 +20,7 @@ Parquet footer 的 `total_uncompressed_size` 是列编码未压缩字节数，�
 
 ## 已接入的优化
 
-- normalize 通过原生 NeMo Reader 的 Arrow 批读取接口消费文件，复用同一个已打开的 footer；不再先创建整文件 Pandas、整文件 Arrow 和整文件 Python list。最终规范化结果及当前发布检查仍有总量边界。
+- normalize 的 Parquet 分支通过原生 NeMo Reader 的 Arrow 批接口消费文件，复用同一个已打开的 footer；不再先创建整文件 Pandas、整文件 Arrow 和整文件 Python list。未压缩 JSONL/NDJSON 分支逐物理行读取，保留原文件字节偏移；验收仅缓存被引用行的偏移，不为全部原始行创建索引。最终规范化结果及当前发布检查仍有总量边界。
 - 一次 select 只读取输入一次，复用原生 `Filter`、`Modify`、`ParquetWriter` 产生保留、排除及决定记录。三个 channel 继续分别验收；任一缺失、重复或数量不守恒都拒绝发布。
 - 内容 XXH3 通过原生 `Score` 计算一次，再用 `Modify` 复制到两个身份字段；不会用其他哈希替代 Marin 的内容 ID。
 - 属性 join 在 worker 初始化时推断每列 Arrow 类型，在处理每批时只检查和提取本批 ID。避免每批重新扫描全量属性、重建全量 key set。

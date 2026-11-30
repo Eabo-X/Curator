@@ -14,12 +14,13 @@ from typing import Any
 import pyarrow.parquet as pq
 
 from .artifacts import ArtifactStore
-from .config import RECIPE_DIR, REPOSITORY, _bounds, validate_main_sources
+from .config import RECIPE_DIR, REPOSITORY, _bounds
 from .contracts import ContractError, require_eval
 from .extensions import component_catalog
 from .inputs import resolve_l0_inputs, resolve_l1_inputs
 from .profiles import source_profile
-from .source_adapter import require_normalization_partition
+from .raw_formats import raw_format, require_normalization_reader
+from .source_adapter import read_jsonl_records, require_normalization_partition
 
 STOPS = ("ingest", "normalize", "clean", "dedup", "decontam")
 
@@ -126,38 +127,78 @@ def _input_specs(
                 }
             )
         return specs, []
-    validate_main_sources(config)
     return list(sources.values()), []
 
 
-def _inspect_source(source: dict[str, Any], until: str) -> tuple[dict[str, Any], list[str]]:
-    files, warnings, rows = [], [], 0
-    for name in source["files"]:
-        path = Path(name).resolve(strict=True)
-        if path.is_relative_to(REPOSITORY):
-            msg = "Contributor data must stay outside the source repository"
-            raise ContractError(msg)
-        parquet = pq.ParquetFile(path)
+def _jsonl_metadata(source: dict[str, Any], path: Path, maximum: int) -> tuple[dict[str, Any], list[str]]:
+    count, warnings = 0, []
+    rows_exact = True
+    has_text = has_id = has_object = False
+    for _, payload, error in read_jsonl_records(path, {"file_order": 0, "name": path.name}):
+        count += 1
+        if isinstance(payload, dict) and error is None:
+            has_object = True
+            has_text |= source.get("text_field", "text") in payload
+            has_id |= source.get("id_field", "id") in payload
+        if count > maximum:
+            rows_exact = False
+            break
+    if rows_exact and has_object and not has_text:
+        msg = f"Missing text_field={source.get('text_field', 'text')!r} in {path}"
+        raise ContractError(msg)
+    if not has_id:
+        warnings.append(f"{path.name}: source ID column absent; raw line/byte location remains the business identity")
+    return {"rows": count, "rows_exact": rows_exact, "schema_check": "record_level_during_normalize"}, warnings
+
+
+def _parquet_metadata(source: dict[str, Any], path: Path) -> tuple[dict[str, Any], list[str]]:
+    warnings = []
+    with pq.ParquetFile(path) as parquet:
         text_field = source.get("text_field", "text")
-        if until != "ingest" and text_field not in parquet.schema_arrow.names:
+        if text_field not in parquet.schema_arrow.names:
             msg = f"Missing text_field={text_field!r} in {path}; a mapping typo must not silently reject every row"
             raise ContractError(msg)
         if source.get("id_field", "id") not in parquet.schema_arrow.names:
             warnings.append(f"{path.name}: source ID column absent; raw location remains the business identity")
-        rows += parquet.metadata.num_rows
-        files.append(
-            {
-                "path": str(path),
-                "rows": parquet.metadata.num_rows,
-                "bytes": path.stat().st_size,
-                "text_type": str(parquet.schema_arrow.field(text_field).type)
-                if text_field in parquet.schema_arrow.names
-                else None,
-            }
-        )
+        return {
+            "rows": parquet.metadata.num_rows,
+            "text_type": str(parquet.schema_arrow.field(text_field).type),
+        }, warnings
+
+
+def _inspect_source(
+    source: dict[str, Any], until: str, maximum_records: int, maximum_bytes: int
+) -> tuple[dict[str, Any], list[str]]:
+    files, warnings, rows = [], [], 0
+    rows_exact = True
+    for name in sorted(source["files"]):
+        path = Path(name).resolve(strict=True)
+        if path.is_relative_to(REPOSITORY):
+            msg = "Contributor data must stay outside the source repository"
+            raise ContractError(msg)
+        files.append({"path": str(path), "format": raw_format(path), "bytes": path.stat().st_size, "rows": None})
+    for item in files:
+        if until == "ingest":
+            continue
+        path = Path(item["path"])
+        kind = require_normalization_reader(path)
+        if item["bytes"] > maximum_bytes:
+            msg = f"Input {path} exceeds max_input_bytes={maximum_bytes}; do not parse it before planning its size"
+            raise ContractError(msg)
+        if rows_exact:
+            metadata, notes = (
+                _jsonl_metadata(source, path, maximum_records - rows)
+                if kind == "jsonl"
+                else _parquet_metadata(source, path)
+            )
+            item.update(metadata)
+            warnings.extend(notes)
+            rows += item["rows"]
+            rows_exact = item.get("rows_exact", True)
     return {
         "source_id": source["source_id"],
-        "rows": rows,
+        "rows": None if until == "ingest" else rows,
+        "rows_exact": until != "ingest" and rows_exact,
         "files": files,
         "language": source.get("language"),
         "data_types": source.get("data_types", ["other"]),
@@ -236,7 +277,7 @@ def _check_limits(inspected: list[dict[str, Any]], maximum: int, maximum_bytes: 
     )
     if size > maximum_bytes:
         errors.append(f"Combined input bytes {size} exceed max_input_bytes={maximum_bytes}")
-    if sum(item["rows"] for item in inspected) > maximum:
+    if sum(item["rows"] or 0 for item in inspected) > maximum:
         warnings.append(
             "Combined input row upper bound exceeds max_records; publication requires the actual post-clean/normalize merged output to fit"
         )
@@ -274,7 +315,12 @@ def preflight(
             profile = source_profile(config, source["source_id"])
             profiles[source["source_id"]] = profile
             required_gpu |= until != "ingest" and profile["policy"]["normalize"]["dedup_mode"] == "exact"
-            item, notes = _inspect_source(source, until)
+            if until != "ingest":
+                require_normalization_partition(
+                    sum(Path(name).stat().st_size for name in source["files"]),
+                    profile["policy"]["normalize"]["target_partition_bytes"],
+                )
+            item, notes = _inspect_source(source, until, maximum, maximum_bytes)
             inspected.append(item)
             warnings.extend(notes)
             errors.extend(_normalization_limits(item, profile, until, maximum))

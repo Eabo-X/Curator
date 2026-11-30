@@ -7,10 +7,10 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-from .config import validate_main_sources
 from .contracts import LEVEL_SCHEMA_VERSION, LEVELS, ContractError, EvalPendingError, level_requirements, require_eval
 from .eval_catalog import catalog_status
 from .extensions import ACTIVE_SLOTS, SLOTS
+from .raw_formats import NORMALIZATION_FORMATS, raw_format
 
 CHECKS = {
     "tracking": [
@@ -172,8 +172,6 @@ def validation_plan(kind: str, eval_manifest: str | None = None) -> dict[str, An
 def main_pipeline_plan(
     config: dict[str, Any], *, input_artifacts: list[str] | None = None, raw_artifacts: list[str] | None = None
 ) -> dict[str, Any]:
-    if not input_artifacts:
-        validate_main_sources(config)
     eval_reference = None
     if config.get("eval_manifest"):
         with contextlib.suppress(EvalPendingError):
@@ -191,8 +189,21 @@ def main_pipeline_plan(
             "dedup": "L1",
             "decontam": "L2_if_all_gates_complete",
         },
-        "source_submission_format": "parquet",
-        "data_storage_format": "parquet",
+        "source_submission_format": "upstream_native",
+        "data_storage_format": {"L0": "upstream_native", "L1-L4": "parquet"},
+        "normalization_readers": sorted(NORMALIZATION_FORMATS),
+        "source_formats_basis": "configured_paths_only; preflight resolves any fixed L0 inventory",
+        "source_formats": {
+            source["source_id"]: [
+                {
+                    "path": path,
+                    "format": raw_format(path),
+                    "normalization_reader_available": raw_format(path) in NORMALIZATION_FORMATS,
+                }
+                for path in source["files"]
+            ]
+            for source in config["sources"]
+        },
         "main_entrypoint": "run",
         "reference_entrypoint": "run-reference",
         "cpu_fallback": False,

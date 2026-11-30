@@ -39,7 +39,7 @@
 
 **正式训练分词从联合 L3 开始。L3 同时保留未 tokenized 的 `representation=text` 正文版，以及从它派生的 `representation=tokenized` Qwen token 表版。** 两份均用 Parquet，后者指向前者的固定产物 ID，保留同一文档、评分和域，不因分词升级为 L4。为质量 percentile 临时计算 Qwen 长度，只产生未分级的计数属性，不提前发布训练 tokenized 语料。
 
-**数据存储统一使用 Parquet。** L0 原始 Parquet 文件按字节封存；L1–L4、质量分数、桶号、域分配、token 表、排除记录、错误记录、逐条决定和 lineage 等数据表，均以 `.parquet` 分片保存。配置、manifest、校验清单和提交标记属于运行控制元数据，保留各自格式，不用于承载样本数据。
+**L0 保留上游原始格式和字节；L1 起统一使用 Parquet。** L0 可以是 JSONL、WARC、Parquet、压缩包或其他原始文件，逐文件保留名称、字节数、来源版本和 SHA-256，不要求转换或包装为 Parquet。L1–L4 的正文、质量分数、桶号、域分配、token 表、排除记录、错误记录、逐条决定和 lineage 等数据表，均以 `.parquet` 分片保存。配置、manifest、校验清单和提交标记属于运行控制元数据，保留各自格式。
 
 Megatron-LM 训练读取边界可能需要 `.bin/.idx`；正式数据版本仍保存为 Parquet。若训练器要求二进制索引，在该边界按需生成可重建缓存，并记录其 Parquet 输入版本。这一转换出口尚未接入。
 
@@ -88,7 +88,7 @@ Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯�
 
 | 贡献操作 | 固定输入 → 输出 | 当前调用与下一道门槛 |
 | --- | --- | --- |
-| 接入/归档 | 原始 Parquet → L0 | `--until ingest`；其他原文件的可逆归档 Adapter 待接 |
+| 接入/封存 | 任意上游原始文件 → 同格式 L0 | `--until ingest`；只复制与核验字节，不解析、解压或改写 |
 | 修改字段映射或 normalize profile | 同一个 L0 → 独立 L1-A/L1-B | `--from-l0 <id> --until normalize`；对照正文、内容 ID、保留/排除与来源还原 |
 | 修改清洗方法 | 同一个 L1 → 独立清洗后 L1-A/L1-B | 路线 B；分别继续同一 dedup/decontam/quality/domain 政策 |
 | 跨源去重 | 清洗后 L1＋固定参考 Pool → 去重后 L1 | `--until dedup`；保存 exact/fuzzy 证据，等待 eval 去污 |
@@ -111,11 +111,13 @@ Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯�
 | `body` | string | 原始正文，如“这里是正文。” |
 | `url` | string，可空 | 来源附加信息，如原文地址 |
 
-用后面的字段映射配置指定正文列即可，不必为接入而删除其他原始字段。来源本身已经是 Parquet 时，原始文件作为 L0 输入快照保留；normalize 产生独立 L1，正文改写同样另存派生结果。
+L0 不要求正文列，也不因归档而删除字段或解压原件。normalize 时再用后面的字段映射指定正文与原 ID；原始文件作为 L0 输入快照保留，归一化产生独立的 Parquet L1，正文改写同样另存派生结果。
 
-JSONL、WARC、HTML 等外部格式通过 Adapter 转为 Parquet 后进入正式存储。需要逐字节保留非 Parquet 原文件时，以 Parquet binary 列进行可逆归档；大文件分块需记录原文件身份、字节偏移、块顺序和 SHA-256，并验证还原后的文件校验和。原始归档 Adapter 尚需接入，不能用转成正文后的 Parquet 宣称原始字节已完整保留。
+`run --until ingest` 接受上游原始格式，包括 JSONL、WARC、HTML、Parquet 和压缩包；L0 原样封存，不把它们放进 Parquet binary 列。**当前 normalize 已接线的格式是未压缩 JSONL/NDJSON 和 Parquet**：前者保留物理行号、原文件字节偏移及坏行证据，后者复用 NeMo Arrow 批读并保留 row group/组内行号。
 
-正式 `plan` / `run` 校验输入分片为 `.parquet`；模板也默认 Parquet。底层 JSONL 兼容代码只供参考工具或经过说明的适配使用，不能绕过正式提交规则。外部非 Parquet 原始字节的可逆归档 Adapter 尚未实现，当前不能直接用该类原文件启动正式贡献路线。
+WARC、HTML、JSON 数组及压缩文件可以先成为 L0；归一化前需接入保留来源定位的 NeMo Reader/提取 Adapter。`.jsonl.gz` 目前也在此范围内，不能把解压后的偏移当作原压缩文件的偏移。缺少 Adapter 时明确停在 L0，不把未知格式按 JSONL 试读，也不将后缀改成 `.parquet` 绕过检查。NeMo 已有 Common Crawl/WARC 和 HTML 提取组件，可在贡献组件路线中复用并接入。
+
+历史 Parquet binary 传输/归档产物保留为历史辅助产物；它们不替代本规则中的上游原件。需要从辅助归档恢复原件时，核对还原文件的原始 SHA-256，发布新的 L0 引用。此版本不自动迁移或覆盖既有集群数据。
 
 提交来源时，还需提供获取地址、真实版本依据、许可或使用限制、预期语种、数据类型、文件数量和体量。这些来源说明随贡献报告保存；不要把当前配置未定义的字段直接塞进 `sources`，配置会拒绝未知字段。
 
@@ -146,7 +148,7 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
 | `sources` | 本次接入的候选来源列表；正式去重另以 `dedup.reference_pool_artifact_id` 固定原数据集 Pool。只列一个新来源不会自动找到历史 Pool。 |
 | `source_id` | 来源的稳定语义身份，用于来源归属及政策匹配；建议使用 `组织/数据集`。同一来源换版本时沿用来源身份，在 `revision` 区分版本。不要为获得去重豁免而改名。 |
 | `revision` | 来源实际发布版本、快照标识或其他可核实的版本字符串。未知时填 `null`；文件内容另由 SHA-256 固定。 |
-| `files` | 该来源的实际 Parquet 输入文件列表。当前不自动展开目录或下载数据；同一物理文件不能重复注册。 |
+| `files` | 该来源的上游原始文件列表；L0 保持原格式和字节。当前不自动展开目录或下载数据；同一物理文件不能重复注册。`ingest` 不读取正文，`normalize` 才按已接线的 Reader 检查格式与字段。 |
 | `text_field` | 原始记录中正文列的名称。本例为 `body`；省略时使用 `text`。 |
 | `id_field` | 原始记录中来源身份列的名称，通常为 `id`。它保留为来源记录 ID，不替代项目生成的 `trace_record_id`。缺失时来源 ID 可为空。 |
 | `language` | 本配置赋给该来源记录的语种字符串，如 `zh`、`en`；未知时 `null`。当前不是自动语言识别开关，也不会自动读取原始 payload 的同名字段。 |
@@ -408,7 +410,7 @@ python -m curator_pretrain validation-plan --kind cleaning
 
 | 组件类别 | 接入位置与职责 | 主要代码入口 |
 | --- | --- | --- |
-| Adapter / Reader | ① 外部格式的可逆 Parquet 归档与统一记录，保留定位 | `source_adapter.py`、NeMo `BaseFileReader` 扩展；非 Parquet 归档入口待接 |
+| Adapter / Reader | ① 原始格式 L0 → 保留定位的 Parquet L1 | `source_adapter.py`、NeMo `BaseFileReader` 扩展与原生 Parquet 批读；WARC/HTML/压缩文件的 normalize Adapter 待接，L0 封存无需该 Adapter |
 | Cleaner / map 扩展 | ② 一对一改写或增加字段；最终保留/拒绝由主流程记录 | `extensions.py` 的 `cleaner` / `after_clean`，已接入 `pipeline.py` |
 | Rule Filter | ② 全部正文改写之后生成统计与保留判定，主线统一保存排除记录 | `extensions.rules`、`rules.py`，复用 NeMo DocumentFilter/Score/Modify/Filter，不按数据集文件名分支 |
 | Dedup | ② 检测属性、候选与代表核验；最终政策另行执行 | `marin_nemo.py` 复用原生 Workflow/Stage，`dedup.py`＋固定 containment 内核；Linux/GPU 待验收 |
@@ -444,7 +446,7 @@ python -m curator_pretrain validation-plan --kind cleaning
 | `level` | L0–L4 数据层级，含义与升级约束见路线 A；清洗继续保持 L1，评分/聚类属性中间产物不授予层级。 |
 | `level_schema_version` | 当前层级语义版本 `"2.0"`，防止把旧 L3 错当成新 L3；正文组件必须保留。 |
 | `trace_source_locator` | 原始文件、行或 Parquet row-group 定位；保留以供回溯。 |
-| `source_payload_json` | 原始记录 payload 的保留视图；当前为 Parquet 内的字符串列，名称不表示另存 JSONL 文件。正文改写不覆盖它，原始二进制字节另外可逆归档。 |
+| `source_payload_json` | 原始记录 payload 的保留视图；当前为 Parquet 内的字符串列，名称不表示另存 JSONL 文件。正文改写不覆盖它；上游原始字节由 L0 原件保留，不能用此列替代。 |
 | `language`、`data_types` | 来源／记录语种和类型标签；按声明的适用范围保留或通过独立、可追溯组件更新。 |
 
 前六项是当前正文保护列，必须保留非空字符串值；`text` 必须是非 null 字符串，空字符串交由非空规则标记并排除。保留其他输入列同样是默认要求；只输出 `id,text,score` 会丢失来源与后续条件，应在接口审查中被发现。

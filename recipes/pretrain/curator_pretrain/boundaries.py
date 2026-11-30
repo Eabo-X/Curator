@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 from .contracts import PROTECTED_COLUMNS, ArtifactRef, assert_level, digest
 from .dedup import content_id
 from .quality import assign_buckets, ensemble_max_buckets
+from .raw_formats import raw_format, require_normalization_reader
 from .reports import domain_mapping, quality_policies, require, resolve_report
 
 if TYPE_CHECKING:
@@ -108,6 +109,7 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, al
     }
     require(bool(raw), "A corpus must consume a real raw-source ancestry even when its output is empty")
     parquet_metadata = {}
+    jsonl_locators = []
     for row in rows:
         require(
             {"trace_source_locator", "data_types", "language"} <= set(row),
@@ -126,7 +128,15 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, al
             and locator.get("file") == files[locator["file_order"]]["name"],
             "Record locator does not refer to a file in its consumed L0 inventory",
         )
-        _locator_bounds(snapshot, raw_ref, locator, files[locator["file_order"]], parquet_metadata)
+        entry = files[locator["file_order"]]
+        if raw_format(entry["name"]) == "jsonl":
+            source = snapshot.store.root / raw_ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}"
+            index = locator.get("row_index")
+            if type(index) is int and index >= 0:
+                parquet_metadata.setdefault((source, "requested_lines"), set()).add(index)
+            jsonl_locators.append((raw_ref, locator, entry))
+        else:
+            _locator_bounds(snapshot, raw_ref, locator, entry, parquet_metadata)
         require(
             row["trace_record_id"] == digest({"snapshot": row["trace_source_snapshot_id"], "locator": locator}),
             "Business record ID no longer matches its frozen raw-source locator",
@@ -139,6 +149,8 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, al
                 and content_id(row["text"]) == row["trace_content_hash"] == row.get("id"),
                 "Text records need nonblank text and an XXH3 content hash of the actual saved text",
             )
+    for raw_ref, locator, entry in jsonl_locators:
+        _locator_bounds(snapshot, raw_ref, locator, entry, parquet_metadata)
 
 
 def _locator_bounds(
@@ -149,7 +161,8 @@ def _locator_bounds(
         isinstance(index, int) and not isinstance(index, bool) and index >= 0,
         "Source row index must be a nonnegative integer",
     )
-    if entry["name"].endswith(".parquet"):
+    kind = require_normalization_reader(entry["name"])
+    if kind == "parquet":
         source = snapshot.store.root / raw_ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}"
         if source not in cache:
             cache[source] = pq.ParquetFile(source).metadata
@@ -165,6 +178,24 @@ def _locator_bounds(
         require(
             isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset < entry["bytes"],
             "Source byte offset lies outside the actual L0 file",
+        )
+        source = snapshot.store.root / raw_ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}"
+        key = (source, "jsonl_offsets")
+        if key not in cache:
+            wanted = cache[(source, "requested_lines")]
+            offsets, position = {}, 0
+            last = max(wanted)
+            with source.open("rb") as stream:
+                for row_index, line in enumerate(stream):
+                    if row_index in wanted:
+                        offsets[row_index] = position
+                    position += len(line)
+                    if row_index >= last:
+                        break
+            cache[key] = offsets
+        require(
+            index in cache[key] and cache[key][index] == offset,
+            "Source JSONL locator must name the actual physical line and its byte start",
         )
 
 

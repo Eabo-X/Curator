@@ -28,7 +28,9 @@
 
 **数据集标签**：`level=L0`、`source_id`、`revision`、`source_snapshot_id`、`data_types`、`language`、`files`。`source_id` 是来源的稳定语义名称；`revision` 是可核实的来源版本，未知允许 `null`；`source_snapshot_id` 由来源、版本和文件清单指纹生成。`files` 每项包含 `file_order`（从 0 开始的封存顺序）、`name`、`bytes`（字节数）和 `sha256`（原件 SHA-256）。`upstream_level` 仅记录上游自报等级，不授予本项目等级。
 
-L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项目 ID。项目的逐条追踪从 L1 建立。当前正式入口只接受原始 Parquet；非 Parquet 原始字节的可逆 Parquet binary 归档 Adapter 仍待实现，不能把提取后的正文当作原件。
+L0 保留上游原始格式和字节：JSONL、WARC、Parquet、压缩包等均直接封存，不要求转成 Parquet 或插入项目 ID。项目的逐条追踪从 L1 建立。L0 封存不解析记录，不验证正文列，也不解压原件；归一化、提取和解压属于 L0 → L1 的独立处理。
+
+当前原生归一化接线支持未压缩 JSONL/NDJSON 与 Parquet；WARC、HTML、JSON 数组和压缩文件需要相应 Reader/提取 Adapter。缺少 Adapter 不影响 `--until ingest` 封存 L0，但会阻止 normalize 和 L1 发布。既有辅助 binary 归档不改标上游原件，恢复原件需要单独验证并发布新版本。
 
 **提交检查**：封存文件集合与 inventory 完全一致；每文件字节数和 SHA-256 一致；来源快照身份与来源、版本及清单绑定；输出位于仓库外且不可覆盖。失败停在未提交 attempt，不生成 L0。
 
@@ -44,7 +46,7 @@ L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项�
 | --- | --- |
 | `trace_record_id` | 原始 `source_snapshot_id` 与记录 locator 的 SHA-256；单条改写保持该业务 ID，split/merge 须另建 ID 和父子关系。不同原始位置的相同正文具有不同业务 ID。 |
 | `trace_source_snapshot_id` / `trace_source_id` | 实际原始快照与语义来源；必须可沿消费的输入 DAG 回到 L0。 |
-| `trace_source_locator` | JSON 字符串定位对象：原文件顺序、文件名、row group 与组内行号。定位必须落在真实封存 Parquet 范围内；参考文本输入另记录 byte offset。 |
+| `trace_source_locator` | JSON 字符串定位对象：包含原文件顺序、文件名；Parquet 记录 row group 与组内行号，JSONL 记录从 0 开始的物理行号和该行在原文件中的字节起点。验收核对真实封存文件中的行位置；字节偏移不是字符数或解压后的位置。 |
 | `trace_source_record_id` / `trace_source_revision` | 来源原 ID 与版本；未知允许空值，不用于替代项目业务 ID。 |
 | `text` | 本版本实际保存的非空正文。改写产生新产物，原正文继续保留。 |
 | `id` / `trace_content_hash` | 实际 UTF-8 正文的 XXH3-128 内容 ID；相同内容一致，改写后重算；与业务记录 ID 不同。 |
@@ -143,7 +145,7 @@ Tokenized metadata 的 `text_parent_artifact_id` 必须指向实际消费且通�
 
 | 边界 | 已实现的检查/接口 | 仍待完成的运行证据 |
 | --- | --- | --- |
-| L0/L1 | 原件、标签、定位/hash、不可变提交和追踪 | 实际 Linux NeMo 集成；非 Parquet 原始归档 Adapter |
+| L0/L1 | 原始格式 L0、标签、定位/hash、Parquet L1、不可变提交和追踪 | 实际 Linux NeMo 集成；WARC/HTML/压缩文件的 normalize Adapter，不需要额外的 L0 Parquet 归档 Adapter |
 | L2 | 原生 NeMo 去重/去污接线，真实依赖与封存 eval 检查 | Linux/Ray/GPU 集成；正式 eval 物化；生产大簇拆分/分批 |
 | L3 正文 | 完整 cohort、政策/映射报告、分数/桶/域一致性检查 | 模型评分、20 域及 join 执行器、对应 Proxy 实验 |
 | L3 tokenized | 同级父文本、标签继承、token 数和 EOD 检查 | 固定 Qwen 资产、实际 tokenizer Stage、训练格式往返 |

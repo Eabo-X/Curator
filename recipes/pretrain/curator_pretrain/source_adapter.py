@@ -20,6 +20,7 @@ from .contracts import (
     file_sha256,
 )
 from .dedup import content_id
+from .raw_formats import require_normalization_reader
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -40,7 +41,8 @@ def source_inventory(source: dict[str, Any]) -> list[dict[str, Any]]:
 def read_raw_records(folder: Path, files: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any], Any, str | None]]:
     for item in files:
         path = folder / "raw" / f"{item['file_order']:06d}-{item['name']}"
-        if path.suffix == ".parquet":
+        kind = require_normalization_reader(path)
+        if kind == "parquet":
             parquet = pq.ParquetFile(path)
             for group in range(parquet.num_row_groups):
                 row_index = 0
@@ -55,22 +57,30 @@ def read_raw_records(folder: Path, files: list[dict[str, Any]]) -> Iterator[tupl
                         yield locator, row, None
                         row_index += 1
         else:
-            offset = 0
-            with path.open("rb") as stream:
-                for row_index, raw in enumerate(stream):
-                    locator = {
-                        "file_order": item["file_order"],
-                        "file": item["name"],
-                        "row_index": row_index,
-                        "byte_offset": offset,
-                    }
-                    offset += len(raw)
-                    try:
-                        row = json.loads(raw)
-                    except (ValueError, UnicodeDecodeError):
-                        yield locator, {"raw_base64": base64.b64encode(raw).decode("ascii")}, "invalid_json"
-                    else:
-                        yield locator, row, None
+            yield from read_jsonl_records(path, item)
+
+
+def read_jsonl_records(path: Path, item: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any, str | None]]:
+    """Keep physical line positions and rejected bytes for the NeMo provenance reader."""
+    if require_normalization_reader(path) != "jsonl":
+        msg = "The line adapter requires an uncompressed JSONL/NDJSON original"
+        raise ContractError(msg)
+    offset = 0
+    with path.open("rb") as stream:
+        for row_index, raw in enumerate(stream):
+            locator = {
+                "file_order": item["file_order"],
+                "file": item["name"],
+                "row_index": row_index,
+                "byte_offset": offset,
+            }
+            offset += len(raw)
+            try:
+                row = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                yield locator, {"raw_base64": base64.b64encode(raw).decode("ascii")}, "invalid_json"
+            else:
+                yield locator, row, None
 
 
 def normalize_records(  # noqa: PLR0913

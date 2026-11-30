@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read-only Parquet layout and current execution-boundary planning."""
+"""Read-only native-source layout and current execution-boundary planning."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
 
-from .config import REPOSITORY, _bounds, validate_main_sources
+from .config import REPOSITORY, _bounds
 from .contracts import ContractError
 from .profiles import source_profile
+from .raw_formats import NORMALIZATION_FORMATS, raw_format
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -26,6 +27,18 @@ def _layout(filename: str) -> dict[str, Any]:
     if path.is_relative_to(REPOSITORY):
         msg = "Contributor inputs must stay outside the source repository"
         raise ContractError(msg)
+    kind = raw_format(path)
+    if kind != "parquet":
+        return {
+            "path": str(path),
+            "format": kind,
+            "physical_bytes": path.stat().st_size,
+            "rows": None,
+            "row_groups": None,
+            "encoded_uncompressed_bytes": None,
+            "largest_row_group_bytes": None,
+            "largest_row_group_rows": None,
+        }
     with pq.ParquetFile(path) as parquet:
         encoded_bytes = largest_bytes = largest_rows = 0
         for index in range(parquet.num_row_groups):
@@ -36,6 +49,7 @@ def _layout(filename: str) -> dict[str, Any]:
             largest_rows = max(largest_rows, group.num_rows)
         return {
             "path": str(path),
+            "format": kind,
             "physical_bytes": path.stat().st_size,
             "rows": parquet.metadata.num_rows,
             "row_groups": parquet.num_row_groups,
@@ -63,14 +77,13 @@ def _layouts(pool: ThreadPoolExecutor, filenames: list[str], window: int) -> Ite
 
 
 def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details: int = 32) -> dict[str, Any]:
-    """Inspect actual footers; planning grants no stage reuse, promotion or resource allocation."""
+    """Inspect native file metadata; planning grants no reuse, promotion or resources."""
     if type(footer_workers) is not int or not 1 <= footer_workers <= MAX_FOOTER_WORKERS:
         msg = "footer_workers must be an integer from 1 to 32"
         raise ContractError(msg)
     if type(file_details) is not int or not 0 <= file_details <= MAX_FILE_DETAILS:
         msg = "file_details must be an integer from 0 to 1000"
         raise ContractError(msg)
-    validate_main_sources(config)
     maximum, maximum_bytes = _bounds(config)
     sources = []
     with ThreadPoolExecutor(max_workers=footer_workers) as pool:
@@ -78,15 +91,19 @@ def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details:
             files = []
             physical = rows = encoded_bytes = file_count = row_groups = 0
             largest_file = largest_group_bytes = largest_group_rows = 0
+            formats = set()
+            rows_known = True
             for item in _layouts(pool, sorted(source["files"]), 2 * footer_workers):
                 file_count += 1
                 physical += item["physical_bytes"]
-                rows += item["rows"]
-                row_groups += item["row_groups"]
-                encoded_bytes += item["encoded_uncompressed_bytes"]
+                formats.add(item["format"])
+                rows_known &= item["rows"] is not None
+                rows += item["rows"] or 0
+                row_groups += item["row_groups"] or 0
+                encoded_bytes += item["encoded_uncompressed_bytes"] or 0
                 largest_file = max(largest_file, item["physical_bytes"])
-                largest_group_bytes = max(largest_group_bytes, item["largest_row_group_bytes"])
-                largest_group_rows = max(largest_group_rows, item["largest_row_group_rows"])
+                largest_group_bytes = max(largest_group_bytes, item["largest_row_group_bytes"] or 0)
+                largest_group_rows = max(largest_group_rows, item["largest_row_group_rows"] or 0)
                 if len(files) < file_details:
                     files.append(item)
             target = source_profile(config, source["source_id"])["policy"]["normalize"]["target_partition_bytes"]
@@ -96,6 +113,8 @@ def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details:
                 blocked.append("distributed_marin_normalization_order_not_wired")
             if rows > maximum:
                 blocked.append("source_coordinator_record_bound")
+            if formats - NORMALIZATION_FORMATS:
+                blocked.append("normalization_reader_adapter_required")
             sources.append(
                 {
                     "source_id": source["source_id"],
@@ -103,12 +122,14 @@ def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details:
                     "file_details_truncated": file_count > len(files),
                     "file_detail_order": "path_ascending_prefix",
                     "physical_bytes": physical,
-                    "rows": rows,
-                    "row_groups": row_groups,
-                    "encoded_uncompressed_bytes": encoded_bytes,
+                    "formats": sorted(formats),
+                    "rows": rows if rows_known else None,
+                    "row_counts_known": rows_known,
+                    "row_groups": row_groups if rows_known else None,
+                    "encoded_uncompressed_bytes": encoded_bytes if rows_known else None,
                     "largest_file_bytes": largest_file,
-                    "largest_row_group_bytes": largest_group_bytes,
-                    "largest_row_group_rows": largest_group_rows,
+                    "largest_row_group_bytes": largest_group_bytes if rows_known else None,
+                    "largest_row_group_rows": largest_group_rows if rows_known else None,
                     "current_file_tasks": file_count,
                     "marin_normalized_partitions": logical_partitions,
                     "marin_target_partition_bytes": target,
@@ -116,7 +137,8 @@ def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details:
                 }
             )
     physical = sum(item["physical_bytes"] for item in sources)
-    total_rows = sum(item["rows"] for item in sources)
+    all_rows_known = all(item["row_counts_known"] for item in sources)
+    total_rows = sum(item["rows"] or 0 for item in sources) if all_rows_known else None
     blockers = sorted({reason for source in sources for reason in source["blockers"]})
     if physical > maximum_bytes:
         blockers.append("combined_coordinator_input_byte_bound")
@@ -127,7 +149,9 @@ def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details:
         "sources": sources,
         "total_input_rows": total_rows,
         "total_physical_bytes": physical,
-        "total_encoded_uncompressed_bytes": sum(item["encoded_uncompressed_bytes"] for item in sources),
+        "total_encoded_uncompressed_bytes": sum(item["encoded_uncompressed_bytes"] or 0 for item in sources)
+        if all_rows_known
+        else None,
         "footer_workers": footer_workers,
         "max_pending_footer_reads": 2 * footer_workers,
         "file_details_per_source": file_details,
@@ -137,6 +161,7 @@ def scale_plan(config: dict[str, Any], *, footer_workers: int = 4, file_details:
         "max_input_bytes": maximum_bytes,
         "blockers": blockers,
         "warnings": [
+            "L0 preserves native bytes. Row counts and decoded size are unknown without parsing non-Parquet originals; use preflight for JSONL.",
             "Parquet uncompressed column bytes are not a Python/Arrow peak-RSS estimate.",
             "Current worker scheduling uses complete files; read batches are not independently scheduled tasks.",
             "Splitting files does not remove source-total or driver join bounds, and can change raw IDs and DF sampling.",

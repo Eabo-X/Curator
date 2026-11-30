@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .artifacts import ArtifactStore
-from .config import RECIPE_DIR, REPOSITORY, validate_main_sources
+from .config import RECIPE_DIR, REPOSITORY
 from .contracts import ArtifactRef, ContractError, digest, require_eval
 from .extensions import ACTIVE_SLOTS, resolve_extensions
 from .fragments import FragmentContext, adopt_fragments
 from .inputs import resolve_l0_inputs, resolve_l1_inputs
 from .profiles import common_policy, source_profile
+from .raw_formats import require_normalization_reader
 from .source_adapter import (
     cleaned_level,
     nonempty_text,
@@ -60,8 +61,6 @@ class MainPipeline(TrackedRun):
         if input_artifacts and raw_artifacts:
             msg = "Select fixed L0 or fixed L1 inputs, not both"
             raise ContractError(msg)
-        if not input_artifacts:
-            validate_main_sources(config)
         if sys.platform != "linux":
             msg = (
                 "The main pipeline requires the Linux NeMo environment. CPU comparisons use run-reference explicitly."
@@ -134,12 +133,17 @@ class MainPipeline(TrackedRun):
 
     @staticmethod
     def _tasks(paths: list[str], parent_artifacts: dict[str, str]) -> list[FileGroupTask]:
+        from nemo_curator.backends.base import BaseStageAdapter
         from nemo_curator.stages.file_partitioning import FilePartitioningStage
         from nemo_curator.tasks import EmptyTask
 
-        tasks = FilePartitioningStage(file_paths=paths, files_per_partition=1, include_file_size=True).process(
-            EmptyTask()
+        planner = FilePartitioningStage(
+            file_paths=paths,
+            files_per_partition=1,
+            file_extensions=sorted({Path(path).suffix for path in paths}),
+            include_file_size=True,
         )
+        tasks = BaseStageAdapter(planner).process_batch([EmptyTask()])
         found = {str(Path(task.data[0]).resolve()) for task in tasks if len(task.data) == 1}
         if found != {str(Path(path).resolve()) for path in paths} or len(tasks) != len(paths):
             msg = "Native file planning must cover each sealed input exactly once"
@@ -834,6 +838,9 @@ class MainPipeline(TrackedRun):
                 "eligible_for_training": False,
                 "next_stage": "normalize",
             }
+        for ref in raw_refs:
+            for item in self.store.verify(ref)["metadata"]["files"]:
+                require_normalization_reader(item["name"])
         with RayClient(include_dashboard=False):
             prepared = self._prepare_sources(sources, raw_refs, until)
             if until == "normalize":
