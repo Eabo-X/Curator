@@ -33,6 +33,10 @@
 
 256 指下载 I/O worker 上限，不是 CPU 进程数。传输、SHA-256 和行数校验完成后仍保持 `union_unsealed`；受限来源、自建 holdout、任务/长度/seed 或完整范围缺失时，继续保存具体等待原因。只有后面的封存流程和 `eval-check` 通过，才能用于 L2 去污。
 
+**参考任务缓存不能只用 `union_target_id` 作为键。** 同一个 union target 可合并多个独立 LMH reference，例如不同 MATH 学科、MGSM 语种或 BBH 变体。缓存须包含 `reference_id`、固定 harness/提取器、运行依赖和来源指纹；复用时核对 reference、任务名、实际 leaf 与文件 SHA。否则同一文件可能被重复报告成多个成功任务，即使合计行数看起来正常。旧批次若出现这种冲突，保留原件并标为覆盖证据待替换，逐 reference 重建，不能以传输校验通过代替语义覆盖。
+
+多个 reference 合流时，记录 ID 也须按 reference 隔离并保留原始 ID，不能仅用 leaf/split/行号。共享底层题目的引用仍分别记录各自覆盖范围；不要把重复引用相加当成新增独立题目。
+
 ## Verifier 的选择与必须记录的参数
 
 | 任务类型 | 选择依据 | 必须冻结的定义与陷阱 |
