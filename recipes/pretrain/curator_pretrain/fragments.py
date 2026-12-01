@@ -108,14 +108,11 @@ def _parent_record_ids(snapshot: Snapshot, parent_id: str) -> set[str]:
     return identities
 
 
-def _validate_source_records(snapshot: Snapshot, parent_id: str, payload: Path) -> None:
-    parent_ref = next(ref for ref in snapshot.application.inputs if ref.artifact_id == parent_id)
-    provenance = snapshot.store.verify(parent_ref)["metadata"]
+def _validate_source_records(payload: Path, provenance: dict[str, Any], files: dict[int, dict[str, Any]]) -> None:
     snapshot_id = provenance.get("source_snapshot_id")
     if not snapshot_id or not provenance.get("source_id"):
         msg = "Source normalization requires a declared raw source snapshot"
         raise ContractError(msg)
-    files = {item["file_order"]: item for item in provenance["files"]}
     columns = ["trace_record_id", "trace_source_snapshot_id", "trace_source_id", "trace_source_locator"]
     for batch in pq.ParquetFile(payload).iter_batches(columns=columns):
         for row in batch.to_pylist():
@@ -148,7 +145,7 @@ def _cached_parent_records(snapshot: Snapshot, parent_id: str, cache: dict[str, 
     return cache[parent_id]
 
 
-def adopt_fragments(  # noqa: C901
+def adopt_fragments(  # noqa: C901,PLR0912,PLR0915
     snapshot: Snapshot,
     receipt_paths: list[Path],
     expected_task_ids: set[str],
@@ -163,6 +160,7 @@ def adopt_fragments(  # noqa: C901
     seen = set()
     seen_records: set[str] = set()
     parent_records: dict[str, set[str]] = {}
+    source_metadata: dict[str, tuple[dict[str, Any], dict[int, dict[str, Any]]]] = {}
     receipts = []
     attempt_root = snapshot.work.parent.resolve()
     parents = {ref.artifact_id for ref in snapshot.application.inputs}
@@ -196,7 +194,11 @@ def adopt_fragments(  # noqa: C901
             raise ContractError(msg)
         parent_id = receipt["input_artifact_id"]
         if source_normalization:
-            _validate_source_records(snapshot, parent_id, payload)
+            if parent_id not in source_metadata:
+                parent = next(ref for ref in snapshot.application.inputs if ref.artifact_id == parent_id)
+                metadata = snapshot.store.verify(parent)["metadata"]
+                source_metadata[parent_id] = metadata, {item["file_order"]: item for item in metadata["files"]}
+            _validate_source_records(payload, *source_metadata[parent_id])
         elif not distinct <= _cached_parent_records(snapshot, parent_id, parent_records):
             msg = "Automatic passthrough lineage requires existing records in the declared parent data"
             raise ContractError(msg)
@@ -208,6 +210,9 @@ def adopt_fragments(  # noqa: C901
         raise ContractError(msg)
     _json_new(snapshot.work / f"fragment_plan-{channel}.json", {"expected_task_ids": sorted(expected_task_ids)})
     _import_fragments(snapshot, receipts, channel, source_normalization=source_normalization)
+    for parent in snapshot.application.inputs:
+        if parent.artifact_id in source_metadata:
+            snapshot.store.verify(parent)
 
 
 def _import_fragments(

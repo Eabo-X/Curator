@@ -1,6 +1,21 @@
 # 主流程参数与 Marin 对齐规则
 
-本文件定义贡献者每一步需要填写或审查的参数。[main.json](configs/main.json) 是运行入口；[marin-profiles.json](configs/marin-profiles.json) 是 normalize、dedup、decontam 的集中语义配置。参考固定为 Marin `e19b29901a8da95c5898d38973448ecf61509fa2`，不是随上游 main 自动变化的默认值。所有有效配置、profile 内容与 SHA-256 进入运行记录和恢复校验。
+本文件定义贡献者每一步需要填写或审查的参数。[main.json](configs/main.json) 是运行入口；四阶段建议值分别从下表JSON实际加载；[marin-profiles.json](configs/marin-profiles.json)只保留具名来源策略、版本和覆盖，不重复保存默认值。参考固定为 Marin `e19b29901a8da95c5898d38973448ecf61509fa2`，不是随上游 main 自动变化的默认值。所有有效配置、profile 内容与 SHA-256 进入运行记录和恢复校验。
+
+## 每个阶段从哪个文件开始
+
+| 阶段 | 实际加载的建议参数 | 定义与使用规则 |
+| --- | --- | --- |
+| ① Normalize | [01-normalize.json](configs/stages/01-normalize.json) | [逐项定义](parameters/01-normalize.md) |
+| ② Clean/Dedup/Decontam | [02-clean-dedup-decontam.json](configs/stages/02-clean-dedup-decontam.json) | [逐项定义](parameters/02-clean-dedup-decontam.md) |
+| ③ Quality/20域 | [03-quality-domains.json](configs/stages/03-quality-domains.json) | [逐项定义](parameters/03-quality-domains.md) |
+| ④ Tokenize/CLIMB Mix | [04-tokenize-mix.json](configs/stages/04-tokenize-mix.json) | [逐项定义](parameters/04-tokenize-mix.md) |
+
+每份文件的schema_version是结构版本，stage是1–4阶段编号，version是政策文件版本字符串，parameters包含该阶段的完整参数树。运行配置的stage_parameters为null时选择仓库默认四文件；只替换其中一阶段时，如 `"stage_parameters":{"normalize":"/absolute/path/01-normalize.json"}`。相对路径按工作配置所在目录解析。复制到仓库外再修改，四份有效JSON、版本、SHA-256及展开值均封存进run，恢复必须一致。
+
+优先级：阶段建议文件 → profile覆盖（normalize/dedup/decontam来源策略）或运行配置显式覆盖（execution/limits/quality/domains/tokenization/mix/scheduling）→ source.reader覆盖。后两者用于兼容旧配置；新贡献建议把参数改在所选阶段文件/profile中，main只负责接线。rules由阶段②提供默认，可由extensions.rules显式选择。components展示来源有效profile，run配置保留全部展开值；不能只检查文件名。
+
+修改规则：语种、类型、字段映射、提取策略和来源例外可逐来源登记；共同Pool的MinHash/核验/去污语义不得混合。算法/质量/域结构改动需新版本与配对验证，纯工程参数还需证明保留/排除集合及原因不变。阶段③④的待填写null不能凭空补成已验证资产。正式运行边界见START_HERE。
 
 ## 对齐复查结论与明确差异
 
@@ -26,18 +41,18 @@
 | 参数 | 定义、取值与使用规则 |
 | --- | --- |
 | `processing_profiles` | profile 文件路径；运行配置中为 `null` 时使用本 recipe 随代码发布的文件。复制工作配置到仓库外后，不需要复制默认 profile。要实验新策略时复制并填写新文件的绝对路径。 |
-| `schema_version` | 运行配置与 profile 文件各自的结构版本，当前均为字符串 `1.0`；不同于数据层级语义版本 `2.0`。 |
+| `schema_version` | 运行配置与 profile 文件各自的结构版本，分别为字符串 `1.0` 和 `1.1`；不同于数据层级语义版本 `2.0`。 |
 | `reference_commit` | profile 对齐的 Marin 完整提交号；当前固定上述版本。修改参考提交需要迁移实现和重新验证。 |
 | `default_profile` | 没有显式选择或来源绑定时使用的具名 profile，当前 `marin_default`。 |
-| `defaults` | 一份完整的语义参数树，由 `normalize`、`dedup`、`decontamination` 三部分组成；下文逐项定义。 |
+| `defaults` | 加载器合成的有效语义树，来自阶段①②参数，再叠加profile覆盖；新schema 1.1文件不保存这个重复字段。旧schema 1.0的defaults仍作为显式覆盖读取并冻结，迁移时核对有效policy哈希。 |
 | `profiles.<name>.version` | 该具名策略的版本字符串。正文处理、保留政策或语义参数改变时发布新版本。 |
 | `profiles.<name>.description` | 策略目的、适用数据及例外说明，不作为执行条件。 |
 | `profiles.<name>.overrides` | 相对 `defaults` 的递归覆盖；未知字段报错，不能以拼错参数得到默认执行。 |
 | `source_bindings` | `source_id → profile 名` 的声明式绑定。只用语义来源身份匹配，不匹配文件名、路径或 level。 |
 | `sources[].processing_profile` | 当前来源显式选择的 profile；优先于 `source_bindings`，为 `null` 时按绑定、默认策略依次解析。最终选择及有效政策保存在记录和 manifest 中。 |
 | `sources[].source_id` | 项目稳定来源身份；不是来源文档原始 ID。原始文档 ID 由 `id_field` 指定。不得通过改名规避政策。 |
-| `sources[].text_field / id_field` | 原始 Parquet 中正文列和原始 ID 列的名称，默认分别是 `text`、`id`。新来源通常先修改这两项，不增加算法分支。 |
-| `sources[].revision / files` | 来源可核实版本和实际输入分片列表。文件按内容 SHA-256 封存为 L0；不存在的版本不编造，填 `null` 并说明。 |
+| `sources[].text_field / id_field` | 来源构造后供 normalize 使用的正文/原 ID 列，默认 `text/id`；具名来源配方固定其组合，冲突覆盖拒绝。未知来源的现成正文可填写映射；题答、消息、仓库先查[来源配方参数](SOURCE_RECIPES.md#参数分别由谁维护)。`ingest` 不要求这些列。 |
+| `sources[].revision / files` | 来源可核实版本和上游原始文件列表。文件按原格式、原字节和 SHA-256 封存为 L0；不存在的版本不编造，填 `null` 并说明。 |
 | `sources[].language / data_types / upstream_level` | 语种、实际内容类型列表和外部自报层级。它们不授予本地 L0–L4；完整定义及例子见 README 的标签表。 |
 
 内置 `marin_default@2` 保留普通元数据并做源内 exact；`marin_bare@2` 只去掉正文视图中的异构附加字段，保留项目追踪列与原始 payload；`marin_no_local_exact@2` 明确关闭 normalize 中的源内 exact，后续全局 exact 仍执行；`marin_keep_fuzzy@2` 保留被标记的 fuzzy 记录，但仍执行检测、exact 和 eval 去污。
@@ -78,11 +93,15 @@ Marin 参考中的 16 个 fuzzy 保留来源绑定在 JSON 的 `source_bindings`
 
 `preflight --config <path> --until <boundary>` 检查实际输入与有效政策；`boundary` 为 `ingest/normalize/clean/dedup/decontam`，默认 `clean`。`--from-l0` 和 `--from-l1` 是可重复的固定输入产物 ID 参数，两者互斥；使用它们时检查真实封存路径，不要求旧的外部源文件路径仍存在。`--static-only` 为布尔开关，默认关闭；开启后跳过 Linux/CUDA 模块要求，只确认数据/配置静态检查，不授予本机运行资格。
 
-输出 `errors` 非空则退出码 2；`static_checks_passed` 与 `can_start_formal_run` 分开记录。检查器验证真实 Parquet metadata、每片正文列、source/merged 记录上限、合并字节上限、规则与参考政策、运行模块的可发现性，以及根仓库/recipe 声明的关键依赖版本。选中的规则及有效参数分别在 `selected_rule_policy/effective_rule_filters` 中；自定义规则按其自己的参数校验器检查，不冒充内置规则。合并原始行数只是上界，若 normalize/clean 后可能缩减到上限内则提示，实际提交仍校验真实合流数量。它不扫描所有值、不执行 Ray/GPU、不证明 NFS 原子提交或模型效果。实际运行也保存该报告并在错误时停止。
+输出 `errors` 非空则退出码 2；`static_checks_passed` 与 `can_start_formal_run` 分开记录。检查器验证输入格式与字段、source/merged 记录上限、合并字节上限、规则与参考政策、运行模块的可发现性，以及根仓库/recipe 声明的关键依赖版本。选中的规则及有效参数分别在 `selected_rule_policy/effective_rule_filters` 中；自定义规则按其自己的参数校验器检查，不冒充内置规则。合并原始行数只是上界，若 normalize/clean 后可能缩减到上限内则提示，实际提交仍校验真实合流数量。它不执行 Ray/GPU，不证明 NFS 原子提交或模型效果。实际运行也保存该报告并在错误时停止。
+
+`--until ingest` 只检查原文件位置、物理字节数和封存条件，不解压、解析记录或读取 Parquet footer；`rows=null` 表示未读取记录数，不是零条。真正封存时逐字节复制并核对 SHA-256。`normalize` 起，Parquet 检查 footer 与正文列，未压缩 JSONL/NDJSON 则逐行解析并检查字段，坏行也计入记录预算；超过 `max_records` 后停止扫描并令 `rows_exact=false`，该计数只用于证明超限，不能拿前缀当成完整数据提交。
+
+L0允许任意上游原始格式。现有normalize支持Parquet、JSONL/NDJSON、JSON对象/数组、HTML、text、WARC/ARC，以及gzip/bz2/xz/zstd和ZIP/TAR容器；正文提取和Parquet读写复用原生NeMo。依赖与字节/成员边界见阶段①参数页。PDF/OCR等未接线格式仍停在L0。不能改后缀或用 Parquet binary 包装冒充已支持的正文输入。格式选择属于执行适配，不改变 Marin 的正文、去重或去污参数。
 
 ## L0 → L1：Normalize
 
-语义配置位于 `defaults.normalize`；来源字段映射仍在 `sources`。
+建议语义值在阶段①的parameters.normalize；加载后出现在有效profile的policy.normalize中。来源字段映射仍在sources。
 
 | 参数 | 定义与默认值 | 调整影响 |
 | --- | --- | --- |
@@ -206,7 +225,7 @@ L3 分两种独立 representation：**`text` 是未训练分词的 Parquet 正�
 
 当前 Xenna 未接线 `max_workers_per_stage`，项目配置拒绝这个键；贡献者应使用 Stage 的 `num_workers()/num_workers_per_node()` 与 `Resources` 资源声明。具体定义和多核限制见 [SCALING.md](SCALING.md#多核调度与存储)。
 
-`limits.max_records` 默认为 5000、允许 1–100000 条；`limits.max_input_bytes` 默认为 67108864 bytes。它们是本 recipe 当前协调器上限，不是抽样或语义删减开关；参考 Pool 也计入合流记录上限。`--resume-run-id` 只在代码、已记录的关键依赖、所有有效配置、profile、输入引用完全相同时恢复；记录包含 Ray/Xenna、PyArrow、RAPIDS/cuDF/图组件、CuPy/RMM 与 dupekit 版本或原生指纹。它不自动认证驱动和硬件的数值等价，改变这些条件仍需运行验证。改变操作需新运行。`--from-l0` 选择封存原件重新 normalize，`--from-l1` 选择固定统一记录重新 clean；两者不能同时指定。
+`limits.max_records` 默认为 5000、允许 1–100000 条；`limits.max_input_bytes` 默认为 67108864 bytes。它们是本 recipe 当前协调器上限，不是抽样或语义删减开关；参考 Pool 也计入合流记录上限。`ingest` 不解析记录，因此不应用记录数上限，但仍检查原文件合计物理字节预算；封存大原件可以显式调整该字节预算，不代表后续 normalize/dedup 的规模限制已解除。`--resume-run-id` 只在代码、已记录的关键依赖、所有有效配置、profile、输入引用完全相同时恢复；记录包含 Ray/Xenna、PyArrow、RAPIDS/cuDF/图组件、CuPy/RMM 与 dupekit 版本或原生指纹。它不自动认证驱动和硬件的数值等价，改变这些条件仍需运行验证。改变操作需新运行。`--from-l0` 选择封存原件重新 normalize，`--from-l1` 选择固定统一记录重新 clean；两者不能同时指定。
 
 质量与 Data Mix 的模型参数、percentile、20 域、token inventory、Base checkpoint、有效预算、seed、曝光限制继续见 README 共用参考。CPT 和 from-scratch 分组验证，不能混合拟合 Predictor。所有改变正文、筛选、评分或采样行为的 profile/组件仍须完成算法对照、管线集成、配对 Proxy/CPT 与独立复验，程序可运行不等于已发布的策略。
 

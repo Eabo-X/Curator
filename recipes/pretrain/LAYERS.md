@@ -28,7 +28,9 @@
 
 **数据集标签**：`level=L0`、`source_id`、`revision`、`source_snapshot_id`、`data_types`、`language`、`files`。`source_id` 是来源的稳定语义名称；`revision` 是可核实的来源版本，未知允许 `null`；`source_snapshot_id` 由来源、版本和文件清单指纹生成。`files` 每项包含 `file_order`（从 0 开始的封存顺序）、`name`、`bytes`（字节数）和 `sha256`（原件 SHA-256）。`upstream_level` 仅记录上游自报等级，不授予本项目等级。
 
-L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项目 ID。项目的逐条追踪从 L1 建立。当前正式入口只接受原始 Parquet；非 Parquet 原始字节的可逆 Parquet binary 归档 Adapter 仍待实现，不能把提取后的正文当作原件。
+L0 保留上游原始格式和字节：JSONL、WARC、Parquet、压缩包等均直接封存，不要求转成 Parquet 或插入项目 ID。项目的逐条追踪从 L1 建立。L0 封存不解析记录，不验证正文列，也不解压原件；归一化、提取和解压属于 L0 → L1 的独立处理。
+
+当前归一化接线支持 Parquet、JSONL/NDJSON、JSON、HTML/text、WARC/ARC、gzip/bz2/xz/zstd 与 ZIP/TAR，使用原生 NeMo 读写/提取及定位薄适配。`.json` 默认仍按 JSON Lines；对象/数组整文件模式须显式选择。来源转换和文件子集还必须匹配[完整配方](SOURCE_RECIPES.md)；未知格式或尚未支持来源仅封存 L0。既有辅助 binary 归档不改标上游原件。
 
 **提交检查**：封存文件集合与 inventory 完全一致；每文件字节数和 SHA-256 一致；来源快照身份与来源、版本及清单绑定；输出位于仓库外且不可覆盖。失败停在未提交 attempt，不生成 L0。
 
@@ -44,8 +46,9 @@ L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项�
 | --- | --- |
 | `trace_record_id` | 原始 `source_snapshot_id` 与记录 locator 的 SHA-256；单条改写保持该业务 ID，split/merge 须另建 ID 和父子关系。不同原始位置的相同正文具有不同业务 ID。 |
 | `trace_source_snapshot_id` / `trace_source_id` | 实际原始快照与语义来源；必须可沿消费的输入 DAG 回到 L0。 |
-| `trace_source_locator` | JSON 字符串定位对象：原文件顺序、文件名、row group 与组内行号。定位必须落在真实封存 Parquet 范围内；参考文本输入另记录 byte offset。 |
-| `trace_source_record_id` / `trace_source_revision` | 来源原 ID 与版本；未知允许空值，不用于替代项目业务 ID。 |
+| `trace_source_locator` | JSON 字符串定位对象：包含原文件顺序、文件名；普通 Parquet 记录 row group/组内行，普通 JSONL 记录物理行和原字节起点。压缩/容器另标 decoded_leaf、成员名/序号、raw_record_sha256 和 Reader policy SHA；该偏移不等于原压缩文件偏移。发布按封存原件和政策重放，物理空行不重编号。 |
+| `source_id` / `trace_source_record_id` | 沿用 Marin normalize 的文档原 ID；按来源构造后的 id_field 取值，前者保留值类型，后者保存字符串。某些来源转换会先生成文档 ID；L0 原始字段仍在 payload/原件。逐条的 source_id 不是来源名称，来源名称用 trace_source_id。 |
+| `trace_source_revision` | 实际来源版本；未知允许空值，不用于替代项目业务 ID。 |
 | `text` | 本版本实际保存的非空正文。改写产生新产物，原正文继续保留。 |
 | `id` / `trace_content_hash` | 实际 UTF-8 正文的 XXH3-128 内容 ID；相同内容一致，改写后重算；与业务记录 ID 不同。 |
 | `source_payload_json` | 原始记录的辅助可读载荷；不能代替 L0 原始字节。原始异构质量/域字段保留在这里，不直接继承为本项目结果。 |
@@ -56,6 +59,8 @@ L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项�
 **提交检查**：业务 ID 全局唯一、追踪字段非空、来源快照真实存在于输入祖先；locator 与原始文件及行范围一致；当前正文非空且内容 hash 正确；等级与 manifest 一致。删除和错误必须保存完整记录、原因与 lineage。真正空输入及实验清洗的空结果也显式物化，保留原始依赖；非空原始来源在 normalize 中全部缺正文/空白时，按 Marin 失败，不发布 L1。
 
 **停留规则**：只做 normalize、正文清洗、跨源 exact/fuzzy 或 substring 后，均停在 L1。新 normalize 从同一 L0 得到 L1-A/B；新 Cleaner 从同一 L1 得到两个 L1 候选；不能用候选方法名称代替新版本。
+
+来源正文构造在非空、内容 ID 与源内 exact 前执行。L1 操作记录完整 source_recipe/name/version/SHA、实际 NeMo source_prepare 组件和有效 profile；原始 payload 不被构造结果覆盖。坏 JSON/解码、来源函数异常或缺片保留失败证据并阻止 L1，不能只发布其余成功记录。正常的来源政策排除则保存 rejected、原因及位置。
 
 正文 map 的诊断快照使用 `processing_role=record_map`、`map_parent_artifact_id` 和 `selection_status=pending`：分别标识一对一变换、真实输入和待保留/排除的状态。它保留同一完整输入集合及原始定位，允许 Cleaner 暂时把正文改成空字符串，以便下一步保存完整 rejected，不能因提前提交检查而中断整批；内容 hash 仍须正确。这类快照不接受为 `--from-l1` 或参考 Pool。只有最终 selection 后的 `selection_status=completed` 结果可作为清洗贡献交付；null 正文仍是组件契约错误。它不构成新的数据层级，始终不能跳到 L2。
 
@@ -78,6 +83,8 @@ L0 不修改原始 Parquet 的逐条标签和列，不要求往原件插入项�
 | `decontamination_evidence_artifact_id` | 实际消费该 dedup 结果的污染检测产物，保存逐条 `trace_decon_result` 和封存 eval 文件。 |
 | `evaluation_manifest_sha256` | 本轮完整 Eval Manifest 的 64 位小写 SHA-256；不是联合目录的 SHA-256。 |
 | `eval_catalog_sha256` | 覆盖要求目录的指纹；标识需要保护哪些评测及范围，不能代替实际数据。 |
+
+去污检测依赖还须直接包含 `df_normalized_source_artifact_ids`：每来源一个真实、清洗前冻结的 normalized 视图，metadata 与有效参数一致。L2 再核验这些消费引用；清洗或去重后文本不能作为 DF 原样本的替代。
 
 逐条继承 L1 全部追踪、正文和类型标签。去重属性、污染命中、公共特征 DF、完整 rejected、decisions 和 lineage 随对应产物保存；`trace_decon_result.contaminated` 是明确布尔判定，相关特征与 eval 索引用于解释命中。检测属性不构成 quality score。
 
@@ -143,7 +150,7 @@ Tokenized metadata 的 `text_parent_artifact_id` 必须指向实际消费且通�
 
 | 边界 | 已实现的检查/接口 | 仍待完成的运行证据 |
 | --- | --- | --- |
-| L0/L1 | 原件、标签、定位/hash、不可变提交和追踪 | 实际 Linux NeMo 集成；非 Parquet 原始归档 Adapter |
+| L0/L1 | 原始格式 L0、来源配方和格式 Adapter、定位/hash、Parquet L1、不可变提交和追踪 | 各来源真实语料/默认 CUDA exact 验证；未支持来源和多分片执行见[对照表](MARIN_SOURCE_INVENTORY.md)与[规模说明](SCALING.md)。无需 L0 Parquet 包装。 |
 | L2 | 原生 NeMo 去重/去污接线，真实依赖与封存 eval 检查 | Linux/Ray/GPU 集成；正式 eval 物化；生产大簇拆分/分批 |
 | L3 正文 | 完整 cohort、政策/映射报告、分数/桶/域一致性检查 | 模型评分、20 域及 join 执行器、对应 Proxy 实验 |
 | L3 tokenized | 同级父文本、标签继承、token 数和 EOD 检查 | 固定 Qwen 资产、实际 tokenizer Stage、训练格式往返 |

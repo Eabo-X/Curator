@@ -20,6 +20,17 @@ from .contracts import (
     file_sha256,
 )
 from .dedup import content_id
+from .raw_formats import raw_layout, require_normalization_reader
+from .source_preparation import PreparedSourceRecord
+from .source_readers import (
+    ReaderOptions,
+    RecordIssue,
+    parse_json_line,
+    read_records,
+    reader_policy,
+    reject_eval_reference,
+)
+from .source_recipes import input_relative_name
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -32,16 +43,26 @@ def source_inventory(source: dict[str, Any]) -> list[dict[str, Any]]:
             "name": Path(name).name,
             "bytes": Path(name).stat().st_size,
             "sha256": file_sha256(Path(name)),
+            **({"relative_name": input_relative_name(source, name)} if source.get("input_root") else {}),
         }
         for index, name in enumerate(sorted(source["files"]))
     ]
 
 
-def read_raw_records(folder: Path, files: list[dict[str, Any]]) -> Iterator[tuple[dict[str, Any], Any, str | None]]:
+def read_raw_records(
+    folder: Path,
+    files: list[dict[str, Any]],
+    *,
+    source: dict[str, Any] | None = None,
+    options: ReaderOptions | None = None,
+    extract: bool = True,
+) -> Iterator[tuple[dict[str, Any], Any, RecordIssue | str | None]]:
     for item in files:
         path = folder / "raw" / f"{item['file_order']:06d}-{item['name']}"
-        if path.suffix == ".parquet":
+        kind = require_normalization_reader(path)
+        if kind == "parquet" and raw_layout(path)[1] is None:
             parquet = pq.ParquetFile(path)
+            reject_eval_reference(parquet)
             for group in range(parquet.num_row_groups):
                 row_index = 0
                 for batch in parquet.iter_batches(batch_size=1024, row_groups=[group]):
@@ -54,27 +75,48 @@ def read_raw_records(folder: Path, files: list[dict[str, Any]]) -> Iterator[tupl
                         }
                         yield locator, row, None
                         row_index += 1
+        elif kind == "jsonl" and raw_layout(path)[1] is None:
+            yield from read_jsonl_records(path, item, reader=(source or {}).get("reader"))
         else:
-            offset = 0
-            with path.open("rb") as stream:
-                for row_index, raw in enumerate(stream):
-                    locator = {
-                        "file_order": item["file_order"],
-                        "file": item["name"],
-                        "row_index": row_index,
-                        "byte_offset": offset,
-                    }
-                    offset += len(raw)
-                    try:
-                        row = json.loads(raw)
-                    except (ValueError, UnicodeDecodeError):
-                        yield locator, {"raw_base64": base64.b64encode(raw).decode("ascii")}, "invalid_json"
-                    else:
-                        yield locator, row, None
+            yield from read_records(path, item, source or {"source_id": "reference"}, extract=extract, options=options)
+
+
+def read_jsonl_records(
+    path: Path, item: dict[str, Any], *, reader: dict[str, Any] | None = None
+) -> Iterator[tuple[dict[str, Any], Any, str | None]]:
+    """Keep physical line positions and rejected bytes for the NeMo provenance reader."""
+    if raw_layout(path) != ("jsonl", None):
+        msg = "The line adapter requires an uncompressed JSONL/NDJSON original"
+        raise ContractError(msg)
+    offset = 0
+    policy = reader_policy(reader)
+    with path.open("rb") as stream:
+        row_index = 0
+        while raw := stream.readline(policy["max_record_bytes"] + 1):
+            if len(raw) > policy["max_record_bytes"] or offset + len(raw) > policy["max_decoded_bytes"]:
+                msg = "JSONL exceeds its record or decoded byte budget; no partial L1 is published"
+                raise ContractError(msg)
+            locator = {
+                "file_order": item["file_order"],
+                "file": item["name"],
+                "row_index": row_index,
+                "byte_offset": offset,
+            }
+            offset += len(raw)
+            if not raw.decode("utf-8", errors="replace").strip():
+                row_index += 1
+                continue
+            try:
+                row = parse_json_line(raw)
+            except (ValueError, UnicodeDecodeError):
+                yield locator, {"raw_base64": base64.b64encode(raw).decode("ascii")}, "invalid_json"
+            else:
+                yield locator, row, None
+            row_index += 1
 
 
 def normalize_records(  # noqa: PLR0913
-    records: Iterator[tuple[dict[str, Any], Any, str | None]],
+    records: Iterator[tuple[dict[str, Any], Any, RecordIssue | str | None]],
     source: dict[str, Any],
     provenance: dict[str, Any],
     maximum_records: int,
@@ -85,10 +127,14 @@ def normalize_records(  # noqa: PLR0913
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     policy = policy or {"bare": False, "drop_fields": [], "max_whitespace_run_chars": 128}
     rows, errors = [], []
-    for locator, payload, error in records:
+    for locator, record_payload, record_issue in records:
+        payload, error = record_payload, record_issue
         if len(rows) + len(errors) >= maximum_records:
             msg = "Bounded record limit exceeded; configure a distributed adapter for larger data"
             raise ContractError(msg)
+        original = payload
+        if isinstance(payload, PreparedSourceRecord):
+            original, payload, error = payload.original, payload.payload, payload.issue
         identity = digest({"snapshot": provenance["source_snapshot_id"], "locator": locator})
         base = {
             "trace_record_id": identity,
@@ -97,11 +143,17 @@ def normalize_records(  # noqa: PLR0913
             "trace_source_locator": json.dumps(locator, sort_keys=True),
             "level": "L1",
             "level_schema_version": LEVEL_SCHEMA_VERSION,
-            "source_payload_json": json.dumps(payload, ensure_ascii=True, default=str),
+            "source_payload_json": json.dumps(original, ensure_ascii=True, default=str),
         }
         text = payload.get(source.get("text_field", "text")) if isinstance(payload, dict) else None
         if error or not isinstance(payload, dict):
-            errors.append({**base, "reason_code": error or "invalid_record", "normalization_outcome": "error"})
+            errors.append(
+                {
+                    **base,
+                    "reason_code": error.reason if isinstance(error, RecordIssue) else error or "invalid_record",
+                    "normalization_outcome": error.outcome if isinstance(error, RecordIssue) else "error",
+                }
+            )
             continue
         if text is None:
             errors.append({**base, "reason_code": "empty_text", "normalization_outcome": "reject"})

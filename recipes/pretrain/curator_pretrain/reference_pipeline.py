@@ -23,6 +23,7 @@ from .profiles import common_policy, source_profile
 from .source_adapter import normalize_records, require_normalization_partition, require_normalized_output
 from .source_adapter import read_raw_records as _read_raw
 from .source_adapter import source_inventory as _source_inventory
+from .source_readers import ReaderOptions
 from .tracking import TrackedRun
 
 if TYPE_CHECKING:
@@ -67,9 +68,18 @@ class ReferencePipeline(TrackedRun):
         super().__init__(config, execution_mode="cpu_reference", resume_run_id=resume_run_id)
 
     def _normalize(self, source: dict[str, Any], raw: ArtifactRef) -> ArtifactRef:
+        from .source_preparation import SourcePrepareFunction
+        from .source_recipes import require_source_recipe, validate_source_scope
+
         raw_manifest = self.store.verify(raw)
         provenance = raw_manifest["metadata"]
         profile = source_profile(self.config, source["source_id"])
+        recipe = require_source_recipe(source)
+        validate_source_scope(source, provenance["files"])
+        if recipe["transform"].get("name") != "marin_source_preparation":
+            msg = "Custom source components require the native NeMo pipeline, not run-reference"
+            raise ContractError(msg)
+        prepare = SourcePrepareFunction(recipe["transform"]["parameters"])
         require_normalization_partition(
             sum(item["bytes"] for item in provenance["files"]),
             profile["policy"]["normalize"]["target_partition_bytes"],
@@ -77,7 +87,15 @@ class ReferencePipeline(TrackedRun):
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             rows, errors = normalize_records(
-                _read_raw(self.store.root / raw.relative_path, provenance["files"]),
+                (
+                    (locator, prepare(payload, issue), None)
+                    for locator, payload, issue in _read_raw(
+                        self.store.root / raw.relative_path,
+                        provenance["files"],
+                        source=source,
+                        options=ReaderOptions(snapshot.work.parent / "reader-cache"),
+                    )
+                ),
                 source,
                 provenance,
                 self.max_records,
@@ -98,6 +116,11 @@ class ReferencePipeline(TrackedRun):
             snapshot.write_rows("data", rows)
             snapshot.write_rows("errors", errors)
             snapshot.write_rows("rejected", excluded)
+            if errors:
+                msg = (
+                    "Source parsing/construction errors prevent L1 publication; evidence remains in the failed attempt"
+                )
+                raise ContractError(msg)
             snapshot.write_rows(
                 "decisions",
                 [
@@ -129,6 +152,8 @@ class ReferencePipeline(TrackedRun):
             key: source.get(key) for key in ("source_id", "text_field", "id_field", "language", "data_types")
         }
         parameters["processing_profile"] = profile
+        parameters["reader"] = source["reader"]
+        parameters["source_recipe"] = source["resolved_source_recipe"]
         return self._execute("normalize:" + source["source_id"], parameters, (raw,), apply)
 
     def _clean(self, source: dict[str, Any], normalized: ArtifactRef) -> ArtifactRef:
@@ -218,7 +243,7 @@ class ReferencePipeline(TrackedRun):
 
         def exact(snapshot: Snapshot) -> dict[str, Any]:
             rows = self.store.read_rows(union)
-            attrs = mark_exact(rows)
+            attrs = mark_exact(rows, normalized_order=True)
             snapshot.write_rows("data", _merge_attributes(rows, attrs))
             snapshot.write_rows("attributes", attrs)
             _lineage(snapshot, union, rows)
@@ -230,7 +255,10 @@ class ReferencePipeline(TrackedRun):
             }
 
         exact_ref = self._execute(
-            "exact_mark", {"canonical_order": ["source_name", "file_order", "row_group", "row_index"]}, (union,), exact
+            "exact_mark",
+            {"canonical_order": ["source_name", "normalized_content_id", "trace_record_id"]},
+            (union,),
+            exact,
         )
         if until == "exact":
             return self._finish([exact_ref], "stopped_after_exact")

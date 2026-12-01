@@ -111,6 +111,7 @@ class TrackedRun(ABC):
                 "source_snapshot_id": snapshot_id,
                 "actual_input_paths": source["files"],
                 "upstream_level": source.get("upstream_level"),
+                "role": source.get("role", "training"),
                 "data_types": source.get("data_types", ["other"]),
                 "language": source.get("language"),
                 "level": "L0",

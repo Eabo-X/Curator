@@ -22,7 +22,14 @@ from nemo_curator.stages.text.io.writer.parquet import ParquetWriter
 from nemo_curator.tasks import DocumentBatch, FileGroupTask
 
 from .contracts import ContractError
-from .dedup import MinHashParams, _check_native, arrow_text_prefix, canonical_source_order, lsh_band_keys
+from .dedup import (
+    MinHashParams,
+    _check_native,
+    arrow_text_prefix,
+    canonical_source_order,
+    lsh_band_keys,
+    normalized_source_order,
+)
 
 if TYPE_CHECKING:
     import cudf
@@ -166,8 +173,10 @@ def _edge_vertices(tasks: list[FileGroupTask]) -> set[int]:
     return vertices
 
 
-def _input(rows: list[dict[str, Any]], folder: Path) -> tuple[list[dict[str, Any]], FileGroupTask]:
-    ordered = sorted(rows, key=canonical_source_order)
+def _input(
+    rows: list[dict[str, Any]], folder: Path, *, normalized_order: bool = False
+) -> tuple[list[dict[str, Any]], FileGroupTask]:
+    ordered = sorted(rows, key=normalized_source_order if normalized_order else canonical_source_order)
     path = folder / "ranked-input.parquet"
     table = pa.table(
         {
@@ -186,11 +195,13 @@ def _input(rows: list[dict[str, Any]], folder: Path) -> tuple[list[dict[str, Any
     return ordered, FileGroupTask(data=[str(path)], dataset_name="marin_dedup_input")
 
 
-def exact_attributes(rows: list[dict[str, Any]], folder: Path) -> list[dict[str, Any]]:
+def exact_attributes(
+    rows: list[dict[str, Any]], folder: Path, *, normalized_order: bool = False
+) -> list[dict[str, Any]]:
     if not rows:
         return []
     folder.mkdir(parents=True, exist_ok=False)
-    ordered, task = _input(rows, folder)
+    ordered, task = _input(rows, folder, normalized_order=normalized_order)
     result = ExactDeduplicationWorkflow(
         output_path=str(folder),
         assign_id=False,

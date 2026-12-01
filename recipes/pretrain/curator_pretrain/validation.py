@@ -7,12 +7,23 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-from .config import validate_main_sources
 from .contracts import LEVEL_SCHEMA_VERSION, LEVELS, ContractError, EvalPendingError, level_requirements, require_eval
 from .eval_catalog import catalog_status
 from .extensions import ACTIVE_SLOTS, SLOTS
+from .raw_formats import NORMALIZATION_FORMATS, raw_format
 
 CHECKS = {
+    "infrastructure": [
+        "frozen_semantic_baseline",
+        "native_backend_integration",
+        "bounded_io_and_peak_memory",
+        "shard_and_channel_conservation",
+        "deterministic_normalized_layout_and_df",
+        "failure_injection_and_recovery",
+        "concurrency_and_shared_storage_stress",
+        "independent_trial_queue_and_failure_isolation",
+        "measured_throughput_tail_latency_and_resources",
+    ],
     "tracking": [
         "immutable_reruns",
         "source_row_roundtrip",
@@ -26,6 +37,12 @@ CHECKS = {
         "level_transition_gates",
     ],
     "adapter": [
+        "pinned_source_registry_branch_and_subset",
+        "construction_before_nonempty_hash_and_local_exact",
+        "source_predicates_and_complete_exclusion_reasons",
+        "original_payload_separate_from_constructed_text",
+        "same_question_different_solution_preservation",
+        "transcript_vs_chat_branch_isolation",
         "field_mapping",
         "original_id_retention",
         "malformed_records",
@@ -159,6 +176,16 @@ def validation_plan(kind: str, eval_manifest: str | None = None) -> dict[str, An
         "experiment_controls": [
             "input_artifact_ids",
             "candidate_change",
+            "code_and_dependency_fingerprints",
+            "source_recipes_and_stage_parameters",
+            "normalized_layout_and_df",
+            "resources_storage_and_concurrency",
+            "failure_recovery_policy",
+        ]
+        if kind in {"infrastructure", "tracking", "adapter"}
+        else [
+            "input_artifact_ids",
+            "candidate_change",
             "base_checkpoint_revision",
             "qwen_tokenizer_revision",
             "effective_token_budget",
@@ -172,8 +199,6 @@ def validation_plan(kind: str, eval_manifest: str | None = None) -> dict[str, An
 def main_pipeline_plan(
     config: dict[str, Any], *, input_artifacts: list[str] | None = None, raw_artifacts: list[str] | None = None
 ) -> dict[str, Any]:
-    if not input_artifacts:
-        validate_main_sources(config)
     eval_reference = None
     if config.get("eval_manifest"):
         with contextlib.suppress(EvalPendingError):
@@ -191,8 +216,21 @@ def main_pipeline_plan(
             "dedup": "L1",
             "decontam": "L2_if_all_gates_complete",
         },
-        "source_submission_format": "parquet",
-        "data_storage_format": "parquet",
+        "source_submission_format": "upstream_native",
+        "data_storage_format": {"L0": "upstream_native", "L1-L4": "parquet"},
+        "normalization_readers": sorted(NORMALIZATION_FORMATS),
+        "source_formats_basis": "configured_paths_only; preflight resolves any fixed L0 inventory",
+        "source_formats": {
+            source["source_id"]: [
+                {
+                    "path": path,
+                    "format": raw_format(path),
+                    "normalization_reader_available": raw_format(path) in NORMALIZATION_FORMATS,
+                }
+                for path in source["files"]
+            ]
+            for source in config["sources"]
+        },
         "main_entrypoint": "run",
         "reference_entrypoint": "run-reference",
         "cpu_fallback": False,
@@ -201,6 +239,9 @@ def main_pipeline_plan(
         "input_artifacts": input_artifacts or [],
         "extension_slots": {"active": sorted(ACTIVE_SLOTS), "reserved": sorted(SLOTS - ACTIVE_SLOTS)},
         "configured_extensions": config.get("extensions", {}),
+        "source_preparation": {
+            source["source_id"]: source.get("resolved_source_recipe") for source in config["sources"]
+        },
         "evaluation_status": pending,
         "evaluation_catalog": catalog_status(Path(config["eval_catalog"])),
         "processing_profiles_sha256": config["resolved_processing_profiles"]["file_sha256"],
@@ -269,7 +310,7 @@ def main_pipeline_plan(
                 "reuse": ["MegatronTokenizerWriter", "CLIMB steps 5-8"],
             },
         ],
-        "validation_branches": ["new_data", "cleaning", "quality_classifier", "data_mix_structure"],
+        "validation_branches": ["new_data", "cleaning", "quality_classifier", "data_mix_structure", "infrastructure"],
         "reference_eval_materials_auto_loaded": False,
         "l4_publication": "specialized validation evidence required; no automatic promotion",
     }

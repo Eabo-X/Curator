@@ -60,6 +60,16 @@ RECORD_COLUMN_TYPES["data_types"] = pa.list_(pa.string())
 RECORD_COLUMN_TYPES["trace_keep_fuzzy_duplicates"] = pa.bool_()
 
 
+def _validate_payload_format(relative: Path, metadata: dict[str, Any]) -> None:
+    channel = relative.parts[0]
+    if channel in CHANNELS and relative.suffix != ".parquet":
+        msg = f"Published {channel} tables must use Parquet; original source bytes belong in L0 raw/"
+        raise ContractError(msg)
+    if channel == "raw" and metadata.get("level") != "L0":
+        msg = "L1 and above reference original bytes through their L0 ancestry; raw files must stay in L0"
+        raise ContractError(msg)
+
+
 def validate_tracing_columns(table: pa.Table) -> None:
     if not set(table.column_names).issuperset(PROTECTED_COLUMNS):
         msg = "A text result cannot discard protected tracing columns"
@@ -128,6 +138,16 @@ def capture_code(repository: Path, recipe_dir: Path) -> tuple[dict[str, Any], by
         "nemo-curator",
         "ray",
         "cosmos-xenna",
+        "warcio",
+        "resiliparse",
+        "trafilatura",
+        "jusText",
+        "pycld2",
+        "zstandard",
+        "lxml",
+        "lxml_html_clean",
+        "beautifulsoup4",
+        "charset_normalizer",
         "pandas",
         "transformers",
         "packaging",
@@ -255,7 +275,18 @@ class Snapshot:
             raise ContractError(msg)
         self.counts[channel] = self.counts.get(channel, 0) + parquet.metadata.num_rows
 
+    def _validate_storage(self, metadata: dict[str, Any]) -> None:
+        for channel in CHANNELS:
+            folder = self.work / channel
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    _validate_payload_format(path.relative_to(self.work), metadata)
+        if (self.work / "raw").exists() and metadata.get("level") != "L0":
+            msg = "L1 and above reference original bytes through their L0 ancestry; raw files must stay in L0"
+            raise ContractError(msg)
+
     def _validate_levels(self, metadata: dict[str, Any]) -> None:
+        self._validate_storage(metadata)
         kind = metadata.get("artifact_kind", "corpus")
         if kind == "report":
             from .reports import validate_report
@@ -532,7 +563,7 @@ class Snapshot:
                 "bytes": path.stat().st_size,
                 "sha256": file_sha256(path),
             }
-            if path.suffix == ".parquet":
+            if path.relative_to(self.work).parts[0] != "raw" and path.suffix == ".parquet":
                 parquet = pq.ParquetFile(path)
                 item["rows"] = parquet.metadata.num_rows
                 item["schema"] = str(parquet.schema_arrow)
@@ -739,25 +770,27 @@ class ArtifactStore:
             msg = "File inventory checksum mismatch"
             raise ContractError(msg)
         listed, counts = set(), {}
-        for line in inventory.read_text().splitlines():
-            item = json.loads(line)
-            listed.add(item["path"])
-            payload = (folder / item["path"]).resolve(strict=True)
-            if (
-                not payload.is_relative_to(folder)
-                or payload.stat().st_size != item["bytes"]
-                or file_sha256(payload) != item["sha256"]
-            ):
-                msg = f"Artifact payload mismatch: {item['path']}"
-                raise ContractError(msg)
-            if payload.suffix == ".parquet":
-                actual_rows = pq.ParquetFile(payload).metadata.num_rows
-                if actual_rows != item.get("rows"):
-                    msg = "Parquet row count does not match inventory"
+        with inventory.open(encoding="utf-8") as stream:
+            for line in stream:
+                item = json.loads(line)
+                _validate_payload_format(Path(item["path"]), manifest["metadata"])
+                listed.add(item["path"])
+                payload = (folder / item["path"]).resolve(strict=True)
+                if (
+                    not payload.is_relative_to(folder)
+                    or payload.stat().st_size != item["bytes"]
+                    or file_sha256(payload) != item["sha256"]
+                ):
+                    msg = f"Artifact payload mismatch: {item['path']}"
                     raise ContractError(msg)
-                channel = Path(item["path"]).parts[0]
-                if channel in CHANNELS:
-                    counts[channel] = counts.get(channel, 0) + actual_rows
+                if Path(item["path"]).parts[0] != "raw" and payload.suffix == ".parquet":
+                    actual_rows = pq.ParquetFile(payload).metadata.num_rows
+                    if actual_rows != item.get("rows"):
+                        msg = "Parquet row count does not match inventory"
+                        raise ContractError(msg)
+                    channel = Path(item["path"]).parts[0]
+                    if channel in CHANNELS:
+                        counts[channel] = counts.get(channel, 0) + actual_rows
         if counts != manifest["counts"]:
             msg = "Physical table counts do not match the artifact manifest"
             raise ContractError(msg)

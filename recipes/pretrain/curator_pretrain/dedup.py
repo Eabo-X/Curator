@@ -73,11 +73,16 @@ def canonical_source_order(row: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def mark_exact(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def normalized_source_order(row: dict[str, Any]) -> tuple[str, str, str]:
+    """The supported single normalized shard is content-ID/trace-ID ordered."""
+    return row["trace_source_id"], row["trace_content_hash"], row["trace_record_id"]
+
+
+def mark_exact(rows: list[dict[str, Any]], *, normalized_order: bool = False) -> list[dict[str, Any]]:
     representatives: dict[str, str] = {}
     attributes = []
 
-    for row in sorted(rows, key=canonical_source_order):
+    for row in sorted(rows, key=normalized_source_order if normalized_order else canonical_source_order):
         key = row["trace_content_hash"]
         record_id = row["trace_record_id"]
         representative = representatives.setdefault(key, record_id)
@@ -266,7 +271,7 @@ def verify_candidates(  # noqa: PLR0913
         attributes.sort(
             key=lambda a: (
                 by_id[a["trace_record_id"]]["trace_content_hash"],
-                canonical_source_order(by_id[a["trace_record_id"]]),
+                normalized_source_order(by_id[a["trace_record_id"]]),
             )
         )
         texts = [by_id[a["trace_record_id"]]["text"][:maximum_document_chars] for a in attributes]

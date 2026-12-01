@@ -1,11 +1,12 @@
 # 预训练数据与组件贡献指南
 
-**第一次使用：[从 L0 开始的操作顺序、默认规则、可选过滤与陷阱](START_HERE.md)。** 下文是两类贡献路线的详细接口和交付要求；参数集中在 [PARAMETERS.md](PARAMETERS.md)，逐层标签集中在 [LAYERS.md](LAYERS.md)。
+**第一次使用：[从 L0 开始的操作顺序、默认规则、可选过滤与陷阱](START_HERE.md)。** 下文按数据、组件和基础设施贡献说明接口与交付要求；参数集中在 [PARAMETERS.md](PARAMETERS.md)，逐层标签集中在 [LAYERS.md](LAYERS.md)。
 
-本指南面向两类贡献者：
+按你的实际任务选择贡献路线：
 
 - **贡献数据与派生结果**：从 L0 开始接入、重新 normalize、生成清洗候选，或沿后续边界贡献去重去污、评分、聚类和 tokenized 结果；每一步有独立输入、输出和验收。
 - **贡献组件**：实现或替换 Adapter、Cleaner、Dedup、Decontamination、Scorer、Clustering、Tokenizer、Data Mix 或追踪组件。
+- **贡献基础设施**：改进读写、分片、资源调度、恢复与吞吐；本指南说明通用验收边界，具体设置与扩展缺口见 [SCALING.md](SCALING.md)。
 
 先完成与你的任务对应的路线。**逐步参数定义与默认值集中见 [PARAMETERS.md](PARAMETERS.md)，可执行语义配置集中见 [marin-profiles.json](configs/marin-profiles.json)**；质量和 Mix 的共用参考在本文末尾。需要新增代码时，使用第二类贡献路线的接口与验证规范。
 
@@ -14,6 +15,8 @@
 **大规模处理：[分片、CPU/内存/I/O 参数与当前扩展边界](SCALING.md)**。0.7.1 修正 raw Parquet 索引列被旧 Pandas 路径丢弃的问题，重新 normalize 的版本规则也在其中。
 
 **L0–L2 标准以 [Marin 最终对齐复查](MARIN_ALIGNMENT.md) 为准**：列明固定源码、默认参数、已修正差异、必需/尽力验收及仍未取得的运行证据。不要把“参数已对齐”读成“生产主线已验收”。
+
+**本轮实际执行范围为 L0 → L2。** 先查[来源选择指南](SOURCE_RECIPES.md)与[292 项来源对照表](MARIN_SOURCE_INVENTORY.md)，再选择完整来源配方。Math 的题答、Code 的仓库、Agentic 的消息必须先构造正文，再检查非空、计算内容 ID 和执行源内 exact；标签不等于已经执行了来源配方。后面的 L3/L4、质量与 Data Mix 是独立接口和待验收路线。
 
 本项目以 NVIDIA NeMo Curator 的组件与执行器为基础，Marin 提供去重、去污和聚类标准，CLIMB 提供 Data Mix 结构。`curator_pretrain` 是项目的配方、追踪与必要适配层；正式计算通过 NeMo Stage 编排。
 
@@ -35,30 +38,32 @@
 
 质量评分与聚类的中间结果保存为 **attributes 产物**，引用同一 L2，不授予 `level`，不把“已评分但未聚类”写成 L2。两项都齐备后才与正文合成 L3。模型、tokenizer、质量桶、域编号和训练准入状态分别记录。
 
-文件提交、方法效果验收和正式训练准入是三个边界。当前版本提交器会核验真实上游产物、完整 cohort、政策/报告内容；`_SUCCESS` 不代表 Proxy 已通过。训练准入执行器尚待接通，任何层级都不能手动设 `eligible_for_training=true`。完整 eval 封存、Linux/GPU 集成及后续执行器仍待完成，不能将整个流程标为“全部验收”。
+文件提交、方法效果验收和正式训练准入是三个边界。当前版本提交器会核验真实上游产物、完整 cohort、政策/报告内容；`_SUCCESS` 不代表 Proxy 已通过。训练准入执行器尚待接通，任何层级都不能手动设 `eligible_for_training=true`。本轮真实 Linux/NeMo/Xenna 的合成 CPU 集成已通过；完整 eval 封存、GPU 去重、正式 L2 及后续执行器仍待完成，不能将整个流程标为“全部验收”。
 
 **正式训练分词从联合 L3 开始。L3 同时保留未 tokenized 的 `representation=text` 正文版，以及从它派生的 `representation=tokenized` Qwen token 表版。** 两份均用 Parquet，后者指向前者的固定产物 ID，保留同一文档、评分和域，不因分词升级为 L4。为质量 percentile 临时计算 Qwen 长度，只产生未分级的计数属性，不提前发布训练 tokenized 语料。
 
-**数据存储统一使用 Parquet。** L0 原始 Parquet 文件按字节封存；L1–L4、质量分数、桶号、域分配、token 表、排除记录、错误记录、逐条决定和 lineage 等数据表，均以 `.parquet` 分片保存。配置、manifest、校验清单和提交标记属于运行控制元数据，保留各自格式，不用于承载样本数据。
+**L0 保留上游原始格式和字节；L1 起统一使用 Parquet。** L0 可以是 JSONL、WARC、Parquet、压缩包或其他原始文件，逐文件保留名称、字节数、来源版本和 SHA-256，不要求转换或包装为 Parquet。L1–L4 的正文、质量分数、桶号、域分配、token 表、排除记录、错误记录、逐条决定和 lineage 等数据表，均以 `.parquet` 分片保存。配置、manifest、校验清单和提交标记属于运行控制元数据，保留各自格式。
 
 Megatron-LM 训练读取边界可能需要 `.bin/.idx`；正式数据版本仍保存为 Parquet。若训练器要求二进制索引，在该边界按需生成可重建缓存，并记录其 Parquet 输入版本。这一转换出口尚未接入。
 
 | 操作 | 当前入口与组件 | 实现及验证边界 |
 | --- | --- | --- |
 | 封存原始 L0 | `run --until ingest` | 只封存原始文件和来源，不进行 normalize；仍要求已准备好的同一 fork Linux 环境 |
-| 正式接入 Parquet、归一化 | `run --until normalize`；NeMo `Pipeline`、`FilePartitioningStage`、`BaseFileReader` 扩展及 `ParquetReaderStage` | 原生接线已写入；需要已有 Linux NeMo 环境，实际 Linux 集成待验证 |
-| 正式清洗、标记非空、保留/拒绝及合流 | `run --until clean`；NeMo `Modify`、`Score`、`Filter`、`ParquetWriter` | 输出仍为 L1；实际 Linux 集成待验证，不作为训练 Pool |
+| 正式接入 Parquet、归一化 | `run --until normalize`；NeMo `Pipeline`、`FilePartitioningStage`、`BaseFileReader` 扩展及 `ParquetReaderStage` | 已通过真实 Linux/NeMo/Xenna 合成 CPU 接入；覆盖 Code 的源内 exact 例外及独立 QA 契约样例。默认 GPU exact 与真实来源仍待验收 |
+| 正式清洗、标记非空、保留/拒绝及合流 | `run --until clean`；NeMo `Modify`、`Score`、`Filter`、`ParquetWriter` | 合成 CPU 多文件/空分片、来源 payload 和清洗前 DF 祖先验证已通过；输出仍为 L1，不作为训练 Pool |
 | 声明式启发式过滤 | `extensions.rules=nemo_heuristic_rules@1`；复用 NeMo WordCount/Numbers/NonAlphaNumeric/RepeatedLines/RepeatedParagraphs | 可按语种和类型选择；完整规则分数及失败原因保留，不默认对所有数据启用；Linux/Ray 集成待验证 |
 | 运行前检查 | `preflight --config ... --until clean`，跨平台仅检查文件可加 `--static-only` | 不启动任务；检查真实 Parquet、正文列、上限、政策/范围及可发现依赖，不代替运行验收 |
 | Marin 规则的跨源去重 | `run --until dedup`；扩展原生 Exact Workflow、Marin kernel 的 MinHash/LSH Stage、原生 cuGraph CC 和 containment 适配 | 必须配置固定参考 Pool；接线已写入，Linux/GPU 集成待验证；未去污仍为 L1 |
 | Marin 规则的正式去污 | `run --until decontam`；原生 Reader/Modify/Score/Filter/Writer＋Marin 特征内核 | 必须有交代 379 项、完整覆盖必需范围的 sealed 实际 eval；全量材料尚未封存，保持等待，未运行正式去污 |
 | 有界精确标记与模糊去重对照 | `run-reference --until exact/verify` | 只作 CPU/算法参考；`verify` 还需固定 Marin 的 `dupekit` 后端，不等于正式 NeMo Workflow 已接入 |
 | 固定 L0 或 L1 产出新派生版本 | `run --from-l0 <id> --until normalize` 或 `--from-l1 <id> --until clean/dedup/decontam` | L0 可重新 normalize；L1 可生成独立清洗候选。两边分别完成 dedup/decontam 才成为 L2-A/L2-B |
-| 查看并选择贡献组件 | `components --config ...`；`ComponentSpec` / `register_component` / `extensions` | `cleaner`、`after_clean`、`rules` 已接线；后续替换 slot 仅登记，等待对应 Workflow |
+| 查看并选择贡献组件 | `components --config ...`；`ComponentSpec` / `register_component` / `extensions` | `source_prepare` 按来源配方接线；`cleaner`、`after_clean`、`rules` 已接线；后续替换 slot 仅登记，等待对应 Workflow |
 | 模型评分、域构建、L3 两种表示、训练搜索与入池发布 | 模型/训练适配尚待接入 | 接口、部分内核和提交契约已有；不因配置存在而宣称已执行或验收 |
 | 查看验证要求 | `validation-plan --kind ...` | 只生成检查计划，不执行验证、不判定通过 |
 
 本项目包要求 Python 3.12 或 3.13；正式 `run` 需要 Linux，并检查 NeMo 与本 recipe 来自同一 fork checkout。缺少 NeMo 时直接报错，不回退到 `run-reference`。CPU 参考回归和源码接口检查不代表 Ray、Xenna 或 GPU 已经运行通过。
+
+0.9.0 的运行证据为24项来源行为对照、8项真实 NeMo/格式集成、5项参数与 Ray 调度检查，均为合成 CPU 样例；另有5项静态配置/文档检查。实际测试代码与本地54个源码/配置文件的 SHA-256 一致。范围和剩余门槛见 [MARIN_ALIGNMENT.md](MARIN_ALIGNMENT.md#090-的实际验证范围)，不能据此给280个来源批量授予验收状态。
 
 默认 normalize 包含源内 exact，使用原生 GPU 去重，因此需准备该 fork 的 `deduplication_cuda12` extra 与匹配 CUDA/RAPIDS；不是只装 `text_cpu` 即可。Fuzzy 还需按固定 Marin checkout 构建 dupekit。依赖继续属于可选功能族，不加入 recipe 的无条件依赖；不会为了在本机执行而替换成另一套 CPU 正式算法。
 
@@ -72,11 +77,13 @@ python -m curator_pretrain --help
 
 `/absolute/path/Curator` 表示你实际的仓库绝对路径。安装使用 editable checkout，以便运行记录能够采集代码版本和正式组件源码。环境创建与同步遵守仓库 `AGENTS.md`；开发检查的临时脚本、数据、缓存和输出放在仓库外，完成后清理。
 
+WARC/HTML 使用该 fork 的 `text_cpu` 可选依赖及所选提取器；读取 `.zst/.zstd` 时再在同一已有环境安装 `python -m pip install -e 'recipes/pretrain[raw_readers]'`。ZIP/TAR、gzip/bz2/xz 使用标准库/fsspec。缺少所选格式的依赖会在预检查或读取时阻止发布，不回退到另一种正文算法。
+
 Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯的 PyPI 镜像；保持相同包版本、wheel 哈希和 TLS 校验，不为解决下载而降低 RAPIDS 版本或替换算法。镜像尚未同步某版本时换镜像；数据/模型仍固定官方 revision 和内容校验，镜像地址只是传输路径。缓存、环境安装与下载日志均在仓库外，避免更改共享实例的全局镜像配置。
 
 项目的 PyArrow 约束为 `>=23,<24`，与当前 Curator/RAPIDS 上限对齐；已有根锁文件环境可用 `pip install --no-deps -e recipes/pretrain` 保留依赖。使用 `uv sync` 时先同步根环境，再安装 recipe；重新同步后可能需要重装这个独立附加包。
 
-下面所有 `/absolute/path/...` 和 `<...>` 都需要替换为真实路径或运行返回的身份。模板的 `tracking_root` 指向个人空间占位路径；Crater 使用已核实的 `/mnt/shared/user/<用户名>/...`。未经用户明确授权，`/mnt/shared/team/Data` 及其全部别名/后代路径只读，不向其中试写、建目录、同步或修改权限。本持续任务仅对 `/mnt/shared/team/Data/Curator/eval_bench` 的指定评测下载、清单与校验已有明确授权，不能扩大到 L0–L4 或其他团队目录。recipe 的不可变快照以 ArtifactRef 指向个人 `tracking/sources` 或 `tracking/artifacts`；目录名不会自动授予等级。数据、模型、checkpoint 和运行结果均位于源码仓库外。
+下面所有 `/absolute/path/...` 和 `<...>` 都需要替换为真实路径或运行返回的身份。模板的 `tracking_root` 指向个人空间占位路径；Crater 使用已核实的 `/mnt/shared/user/<用户名>/...`。未经用户明确授权，`/mnt/shared/team/Data` 及其全部别名/后代路径只读，不向其中试写、建目录、同步或修改权限。团队 eval 的约定位置是 `/mnt/shared/team/Data/Curator/eval_bench`；路径约定不构成写授权，具体任务获准的操作也不能扩大到 L0–L4 或其他目录。recipe 的不可变快照以 ArtifactRef 指向个人 `tracking/sources` 或 `tracking/artifacts`；目录名不会自动授予等级。数据、模型、checkpoint 和运行结果均位于源码仓库外。
 
 <a id="data-contributors"></a>
 
@@ -88,7 +95,7 @@ Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯�
 
 | 贡献操作 | 固定输入 → 输出 | 当前调用与下一道门槛 |
 | --- | --- | --- |
-| 接入/归档 | 原始 Parquet → L0 | `--until ingest`；其他原文件的可逆归档 Adapter 待接 |
+| 接入/封存 | 任意上游原始文件 → 同格式 L0 | `--until ingest`；只复制与核验字节，不解析、解压或改写 |
 | 修改字段映射或 normalize profile | 同一个 L0 → 独立 L1-A/L1-B | `--from-l0 <id> --until normalize`；对照正文、内容 ID、保留/排除与来源还原 |
 | 修改清洗方法 | 同一个 L1 → 独立清洗后 L1-A/L1-B | 路线 B；分别继续同一 dedup/decontam/quality/domain 政策 |
 | 跨源去重 | 清洗后 L1＋固定参考 Pool → 去重后 L1 | `--until dedup`；保存 exact/fuzzy 证据，等待 eval 去污 |
@@ -103,7 +110,7 @@ Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯�
 
 #### A1. 准备输入文件与来源说明
 
-新增来源提交 Parquet 文件，建议提供字符串正文。其他非空值按 Marin 的文本转换规则处理，详见参数文件。例如，`input.parquet` 可以包含以下字段：
+新增来源提交上游原始文件，L0不要求Parquet；归一化后的L1起统一Parquet。对已有表格来源，建议提供可映射的字符串正文。其他非空值按 Marin 的文本转换规则处理，详见参数文件。例如，`input.parquet` 可以包含以下字段：
 
 | 列名 | 类型 | 含义与示例 |
 | --- | --- | --- |
@@ -111,15 +118,17 @@ Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯�
 | `body` | string | 原始正文，如“这里是正文。” |
 | `url` | string，可空 | 来源附加信息，如原文地址 |
 
-用后面的字段映射配置指定正文列即可，不必为接入而删除其他原始字段。来源本身已经是 Parquet 时，原始文件作为 L0 输入快照保留；normalize 产生独立 L1，正文改写同样另存派生结果。
+L0 不要求正文列，也不因归档而删除字段或解压原件。normalize 时再用后面的字段映射指定正文与原 ID；原始文件作为 L0 输入快照保留，归一化产生独立的 Parquet L1，正文改写同样另存派生结果。
 
-JSONL、WARC、HTML 等外部格式通过 Adapter 转为 Parquet 后进入正式存储。需要逐字节保留非 Parquet 原文件时，以 Parquet binary 列进行可逆归档；大文件分块需记录原文件身份、字节偏移、块顺序和 SHA-256，并验证还原后的文件校验和。原始归档 Adapter 尚需接入，不能用转成正文后的 Parquet 宣称原始字节已完整保留。
+`run --until ingest` 接受上游原始格式，包括 JSONL、WARC、HTML、Parquet 和压缩包；L0 原样封存，不把它们放进 Parquet binary 列。**normalize已接线Parquet、JSONL/NDJSON、JSON对象/数组、HTML/text、WARC/ARC，含gzip/bz2/xz/zstd及ZIP/TAR。** 普通JSONL保留物理行号/字节偏移，Parquet复用NeMo Arrow批读并保留row group/组内行号；HTML和WARC复用原生NeMo提取组件。
 
-正式 `plan` / `run` 校验输入分片为 `.parquet`；模板也默认 Parquet。底层 JSONL 兼容代码只供参考工具或经过说明的适配使用，不能绕过正式提交规则。外部非 Parquet 原始字节的可逆归档 Adapter 尚未实现，当前不能直接用该类原文件启动正式贡献路线。
+压缩/容器输入的定位明确记录decoded_leaf偏移、成员序号、内容校验和Reader政策哈希，发布前按原件重放核验；不能把解码偏移当原压缩字节偏移。未知格式和PDF/OCR仍停在L0，不按JSONL试读。跳过成员、非文本响应与提取失败有独立Parquet证据；损坏流或超预算不发布部分L1。选择与参数见[阶段①](parameters/01-normalize.md)。
+
+历史 Parquet binary 传输/归档产物保留为历史辅助产物；它们不替代本规则中的上游原件。需要从辅助归档恢复原件时，核对还原文件的原始 SHA-256，发布新的 L0 引用。此版本不自动迁移或覆盖既有集群数据。
 
 提交来源时，还需提供获取地址、真实版本依据、许可或使用限制、预期语种、数据类型、文件数量和体量。这些来源说明随贡献报告保存；不要把当前配置未定义的字段直接塞进 `sources`，配置会拒绝未知字段。
 
-Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整的 CC 下载、提取及上述原始归档入口。
+项目CLI接收已准备好的原件；CC网络下载继续复用NeMo下载recipe。这里不隐式下载、替换或迁移已有集群原件。
 
 #### A2. 填写配置，并在这里决定标签
 
@@ -137,7 +146,10 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
 
 | 配置参数 | 定义与填写规则 |
 | --- | --- |
-| `schema_version` | 配置契约的版本号；当前为字符串 `"1.0"`。它描述配置结构，不是数据来源版本。 |
+| `schema_version` | 运行配置结构版本，当前字符串1.0；profile结构为1.1，层级语义为2.0。不是数据来源版本。 |
+| `stage_parameters` | 四阶段文件选择；null使用仓库建议值，按normalize/clean/quality/mix键替换指定文件。[每阶段参数、覆盖顺序和版本规则](PARAMETERS.md#每个阶段从哪个文件开始)。 |
+| `sources[].reader / role` | reader选择提取器、解码/成员预算和glob范围；role默认training，evaluation_reference禁止进入训练normalize。[逐项定义](parameters/01-normalize.md)。 |
+| `source_recipes / sources[].source_recipe / input_root` | 完整来源配方目录、该来源选择及上游相对路径根。null 按具名来源绑定，未知现成正文用 field_text；题答、消息或仓库按[来源指南](SOURCE_RECIPES.md)选择，不能只改 data_types。 |
 | `execution.backend` | 正式调度所用 NeMo 执行器，取 `xenna` 或 `ray_data`，默认 `xenna`；两者分别调用 `XennaExecutor`、`RayDataExecutor`。 |
 | `execution.executor_config` | 传给所选原生执行器的选项对象，默认 `{}`，表示沿用该版本 NeMo 的默认设置；具体键由对应执行器 API 定义，不在此另造参数。实际对象进入运行记录与恢复校验。 |
 | `extensions` | 版本化组件选择对象；不填写时使用内置 `marin_whitespace@1`，不附加额外 map。具体入口和参数见[组件接线](#component-interfaces)。 |
@@ -146,7 +158,7 @@ Curator 有 Common Crawl 提取组件，但当前项目 CLI 尚未提供完整�
 | `sources` | 本次接入的候选来源列表；正式去重另以 `dedup.reference_pool_artifact_id` 固定原数据集 Pool。只列一个新来源不会自动找到历史 Pool。 |
 | `source_id` | 来源的稳定语义身份，用于来源归属及政策匹配；建议使用 `组织/数据集`。同一来源换版本时沿用来源身份，在 `revision` 区分版本。不要为获得去重豁免而改名。 |
 | `revision` | 来源实际发布版本、快照标识或其他可核实的版本字符串。未知时填 `null`；文件内容另由 SHA-256 固定。 |
-| `files` | 该来源的实际 Parquet 输入文件列表。当前不自动展开目录或下载数据；同一物理文件不能重复注册。 |
+| `files` | 该来源的上游原始文件列表；L0 保持原格式和字节。当前不自动展开目录或下载数据；同一物理文件不能重复注册。`ingest` 不读取正文，`normalize` 才按已接线的 Reader 检查格式与字段。 |
 | `text_field` | 原始记录中正文列的名称。本例为 `body`；省略时使用 `text`。 |
 | `id_field` | 原始记录中来源身份列的名称，通常为 `id`。它保留为来源记录 ID，不替代项目生成的 `trace_record_id`。缺失时来源 ID 可为空。 |
 | `language` | 本配置赋给该来源记录的语种字符串，如 `zh`、`en`；未知时 `null`。当前不是自动语言识别开关，也不会自动读取原始 payload 的同名字段。 |
@@ -315,6 +327,8 @@ python -m curator_pretrain validation-plan --kind new_data
 
 本路线的比较单位是处理方法，而不是新来源：
 
+如果改变的是 L0 的来源过滤、正文构造或 normalize，固定同一 L0，分别用 `--from-l0 <id> --until normalize` 和两个版本的来源配方生成 L1-A/B，再执行相同的下游验收。不能拿已经按旧配方构造的 L1 来检验新的正文构造；[来源指南](SOURCE_RECIPES.md)说明配方和参数如何版本化。
+
 ```text
 固定 L1 ArtifactRef
   ├─ 旧方法及参数 A → 清洗候选 L1-A
@@ -408,7 +422,7 @@ python -m curator_pretrain validation-plan --kind cleaning
 
 | 组件类别 | 接入位置与职责 | 主要代码入口 |
 | --- | --- | --- |
-| Adapter / Reader | ① 外部格式的可逆 Parquet 归档与统一记录，保留定位 | `source_adapter.py`、NeMo `BaseFileReader` 扩展；非 Parquet 归档入口待接 |
+| Adapter / Reader / Source Prepare | ① 原始格式 L0 → 来源过滤/正文构造 → Parquet L1 | `source_readers.py` 复用 NeMo WARC/HTML/Parquet；`source_preparation.py` 用多输入 `Modify` 调用版本化来源函数，见[来源配方](SOURCE_RECIPES.md)。未知格式/未支持来源停在 L0。 |
 | Cleaner / map 扩展 | ② 一对一改写或增加字段；最终保留/拒绝由主流程记录 | `extensions.py` 的 `cleaner` / `after_clean`，已接入 `pipeline.py` |
 | Rule Filter | ② 全部正文改写之后生成统计与保留判定，主线统一保存排除记录 | `extensions.rules`、`rules.py`，复用 NeMo DocumentFilter/Score/Modify/Filter，不按数据集文件名分支 |
 | Dedup | ② 检测属性、候选与代表核验；最终政策另行执行 | `marin_nemo.py` 复用原生 Workflow/Stage，`dedup.py`＋固定 containment 内核；Linux/GPU 待验收 |
@@ -444,7 +458,7 @@ python -m curator_pretrain validation-plan --kind cleaning
 | `level` | L0–L4 数据层级，含义与升级约束见路线 A；清洗继续保持 L1，评分/聚类属性中间产物不授予层级。 |
 | `level_schema_version` | 当前层级语义版本 `"2.0"`，防止把旧 L3 错当成新 L3；正文组件必须保留。 |
 | `trace_source_locator` | 原始文件、行或 Parquet row-group 定位；保留以供回溯。 |
-| `source_payload_json` | 原始记录 payload 的保留视图；当前为 Parquet 内的字符串列，名称不表示另存 JSONL 文件。正文改写不覆盖它，原始二进制字节另外可逆归档。 |
+| `source_payload_json` | 原始记录 payload 的保留视图；当前为 Parquet 内的字符串列，名称不表示另存 JSONL 文件。正文改写不覆盖它；上游原始字节由 L0 原件保留，不能用此列替代。 |
 | `language`、`data_types` | 来源／记录语种和类型标签；按声明的适用范围保留或通过独立、可追溯组件更新。 |
 
 前六项是当前正文保护列，必须保留非空字符串值；`text` 必须是非 null 字符串，空字符串交由非空规则标记并排除。保留其他输入列同样是默认要求；只输出 `id,text,score` 会丢失来源与后续条件，应在接口审查中被发现。
@@ -587,7 +601,7 @@ python -m curator_pretrain validation-plan --kind quality_classifier
 python -m curator_pretrain validation-plan --kind data_mix_structure
 ```
 
-`--kind` 可选 `tracking`、`adapter`、`cleaning`、`dedup`、`decontamination`、`quality_classifier`、`domain_clustering`、`tokenizer`、`data_mix_structure`、`new_data`、`specialized_data`。选择与你的实际行为变化对应的协议；命令本身不是测试执行器。
+`--kind` 可选 `tracking`、`adapter`、`cleaning`、`dedup`、`decontamination`、`quality_classifier`、`domain_clustering`、`tokenizer`、`data_mix_structure`、`new_data`、`specialized_data`、`infrastructure`。选择与你的实际行为变化对应的协议；命令本身不是测试执行器。
 
 | 验证步骤 | 要回答的问题 | 交付证据 |
 | --- | --- | --- |
@@ -605,6 +619,19 @@ Quality classifier 专项要求：固定模型及内部 tokenizer、输入窗口
 Data Mix 专项要求：固定 Pool、20 域映射、Qwen tokenizer、库存与有效 token 预算；检查候选及预测提案的权重和曝光约束；Predictor 在独立 holdout 检查误差与排序；入围配方必须实际训练，再换 seed 复验。CPT 与 from-scratch 分开成组，不能合并拟合。
 
 提交包含实现、接线、参数定义、调用例子、输入输出契约、固定依赖或模型版本、实际验证及未完成门槛。开发测试文件和临时产物按项目约定放在仓库外；正式证据用产物／报告引用交付。
+
+## 第三类贡献：基础设施与性能
+
+面向改进分片、并发读写、资源调度、恢复和执行效率的贡献者。详细设置、已知规模边界与验收方法统一放在[SCALING.md](SCALING.md)；阶段参数的入口见[PARAMETERS.md](PARAMETERS.md#每个阶段从哪个文件开始)。
+
+`validation-plan --kind infrastructure` 给出共用检查计划，按实际改动声明适用范围；它不执行测试，也不签发通过证据。涉及 L2 或模型效果的对照仍需实际冻结的 Pool/eval。
+
+1. 冻结原数据、参考Pool、eval、处理政策及代码，先给出瓶颈测量与可复现基线。
+2. 优先复用NeMo的Reader、Pipeline、Resources和Ray执行器，只补缺少的接线；工程调整不得改变正文、去重/去污结果和层级门槛。
+3. 验证完整性、故障恢复与实际资源效率，再扩大规模；提交与基线的结果差异、性能范围和未通过边界。涉及Proxy时也验证独立任务的调度与失败隔离。
+4. 参数和执行行为变更发布新版本，附证据与回退方式；性能提升不代替算法或训练效果验收。
+
+本路线不改变数据贡献者的操作步骤。若改动影响正文或选择结果，同时走第二类组件贡献的配对方法验收。
 
 ## 共用参考：组件参数与选择依据
 
@@ -755,7 +782,7 @@ Marin 的[去污测试](https://github.com/marin-community/marin/blob/e19b29901a
 
 来源、语言、质量桶、长度档与语义域分开记录。比较某一轴的贡献时冻结其他控制量；实际训练采样和 packing 还需记录实际曝光与 token 来源映射。
 
-当前只有库存、约束与初始候选计算接口；正式域构建、Parquet token 数据与 Megatron 读取边界的接线、Proxy、Evaluation、Predictor 和训练包发布仍需完成相应项目适配。token 数据的正式版本保存为 Parquet，训练器必需的 `.bin/.idx` 仅作为可重建读取缓存。
+当前有库存、约束、初始候选计算与独立Ray trial调度接口（见SCALING）；正式域构建、Parquet token 数据与 Megatron 读取边界的接线、Proxy、Evaluation、Predictor 和训练包发布仍需完成相应项目适配。token 数据的正式版本保存为 Parquet，训练器必需的 `.bin/.idx` 仅作为可重建读取缓存。
 
 ## 向另一位贡献者或 Codex 交接
 

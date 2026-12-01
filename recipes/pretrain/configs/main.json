@@ -7,8 +7,7 @@
   "extensions": {
     "modules": [],
     "cleaner": null,
-    "after_clean": [],
-    "rules": null
+    "after_clean": []
   },
   "tracking_root": "/absolute/path/personal/curator/tracking",
   "sources": [
@@ -18,86 +17,24 @@
       "files": [
         "/replace/with/actual/source.parquet"
       ],
-      "text_field": "text",
-      "id_field": "id",
+      "source_recipe": null,
+      "input_root": null,
       "language": null,
       "data_types": [
         "web"
       ],
       "upstream_level": null,
-      "processing_profile": null
+      "processing_profile": null,
+      "reader": null
     }
   ],
-  "limits": {
-    "max_records": 5000,
-    "max_input_bytes": 67108864
-  },
   "dedup": {
     "reference_commit": "e19b29901a8da95c5898d38973448ecf61509fa2",
     "reference_pool_artifact_id": null
   },
   "eval_manifest": null,
-  "quality": {
-    "profile": "nemotron_cc",
-    "alternative_profile": "climb_fasttext",
-    "bucket_method": "percentile",
-    "percentiles": [
-      5,
-      10,
-      15,
-      20,
-      25,
-      30,
-      35,
-      40,
-      45,
-      50,
-      55,
-      60,
-      65,
-      70,
-      75,
-      80,
-      85,
-      90,
-      95
-    ],
-    "reference_pool_artifact_id": null,
-    "scoring_model_revisions": null,
-    "tokenizer_id": "Qwen/Qwen3.5-0.8B-Base",
-    "tokenizer_revision": null
-  },
-  "domains": {
-    "method": "marin_spherical_kmeans_cosine_average_linkage",
-    "fine_clusters": 5000,
-    "semantic_domains": 20,
-    "embedding_model_revision": null,
-    "mapping_artifact_id": null
-  },
-  "mix": {
-    "structure": [
-      "mixture_sampling",
-      "proxy_training",
-      "evaluation",
-      "predictor_and_selection"
-    ],
-    "initialization": "fixed_base_cpt",
-    "base_checkpoint": null,
-    "base_checkpoint_revision": null,
-    "effective_token_budget": null,
-    "seed": 42,
-    "maximum_exposure": 4.0
-  },
   "processing_profiles": null,
   "eval_catalog": null,
-  "tokenization": {
-    "input_level": "L3",
-    "tokenizer_id": "Qwen/Qwen3.5-0.8B-Base",
-    "tokenizer_revision": null,
-    "tokenizer_assets_sha256": null,
-    "add_special_tokens": false,
-    "append_eod": true,
-    "eod_token_id": null,
-    "truncate": false
-  }
+  "stage_parameters": null,
+  "source_recipes": null
 }

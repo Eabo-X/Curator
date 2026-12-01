@@ -18,9 +18,20 @@ if TYPE_CHECKING:
     from nemo_curator.stages.base import ProcessingStage
 
 SLOTS = frozenset(
-    {"cleaner", "after_clean", "rules", "dedup", "decontamination", "quality", "domains", "tokenizer", "data_mix"}
+    {
+        "source_prepare",
+        "cleaner",
+        "after_clean",
+        "rules",
+        "dedup",
+        "decontamination",
+        "quality",
+        "domains",
+        "tokenizer",
+        "data_mix",
+    }
 )
-ACTIVE_SLOTS = frozenset({"cleaner", "after_clean", "rules"})
+ACTIVE_SLOTS = frozenset({"source_prepare", "cleaner", "after_clean", "rules"})
 _REGISTRY: dict[tuple[str, str, str], ComponentSpec] = {}
 
 
@@ -180,6 +191,7 @@ def resolve_extensions(config: dict[str, Any], recipe_dir: Path) -> dict[str, li
 
 def component_catalog(config: dict[str, Any], recipe_dir: Path) -> dict[str, Any]:
     from .rules import rule_catalog
+    from .source_recipes import source_binding
 
     selected = resolve_extensions(config, recipe_dir)
     return {
@@ -187,6 +199,16 @@ def component_catalog(config: dict[str, Any], recipe_dir: Path) -> dict[str, Any
         "reserved_slots": sorted(SLOTS - ACTIVE_SLOTS),
         "factories_instantiated": False,
         "native_rule_filters": rule_catalog(),
+        "source_recipes": [
+            {
+                "source_id": source["source_id"],
+                "recipe": source["resolved_source_recipe"],
+                "component": source_binding(source).describe()
+                if source["resolved_source_recipe"]["status"] == "wired"
+                else None,
+            }
+            for source in config.get("sources", [])
+        ],
         "registered": [
             {
                 "slot": spec.slot,
@@ -208,6 +230,34 @@ def _build_marin_whitespace(parameters: dict[str, Any]) -> list[ProcessingStage]
     from .curator_stages import MarinWhitespaceModifier
 
     return [Modify(modifier_fn=MarinWhitespaceModifier(parameters["max_whitespace_run_chars"]))]
+
+
+def _build_source_preparation(parameters: dict[str, Any]) -> list[ProcessingStage]:
+    from .source_preparation import build_source_stages
+
+    return build_source_stages(parameters)
+
+
+def _validate_source_preparation(parameters: dict[str, Any]) -> None:
+    from .source_preparation import validate_source_parameters
+
+    validate_source_parameters(parameters)
+
+
+register_component(
+    ComponentSpec(
+        name="marin_source_preparation",
+        version="1",
+        slot="source_prepare",
+        factory=_build_source_preparation,
+        validate_parameters=_validate_source_preparation,
+        parameter_definitions={
+            "method": "Versioned pure record-construction semantics; exact allowed names and branch provenance are in SOURCE_RECIPES.md.",
+            "options": "Complete source-specific fields, predicates and rendering options; each option is defined in SOURCE_RECIPES.md and the selected versioned recipe.",
+        },
+        defaults={},
+    )
+)
 
 
 register_component(
