@@ -25,12 +25,12 @@ if TYPE_CHECKING:
 
 def normalized_df_inputs(store: ArtifactStore, parent: ArtifactRef) -> tuple[ArtifactRef, ...]:
     """Resolve actual normalized views, before optional cleaners and selection."""
-    pending, seen, sources = [parent], set(), {}
+    pending, seen, sources = [(parent, None)], set(), {}
     while pending:
-        ref = pending.pop()
-        if ref.artifact_id in seen:
+        ref, selected_source = pending.pop()
+        if (ref.artifact_id, selected_source) in seen:
             continue
-        seen.add(ref.artifact_id)
+        seen.add((ref.artifact_id, selected_source))
         manifest = store.verify(ref)
         metadata, operation = manifest["metadata"], manifest["operation"]["name"]
         if (
@@ -38,6 +38,8 @@ def normalized_df_inputs(store: ArtifactStore, parent: ArtifactRef) -> tuple[Art
             and metadata.get("normalization_order_status") == "completed"
         ):
             source = metadata.get("source_id")
+            if selected_source is not None and source != selected_source:
+                continue
             if not source or (source in sources and sources[source] != ref):
                 msg = (
                     "DF requires one fixed normalized view per source; select a consistent source version in the Pool"
@@ -45,7 +47,12 @@ def normalized_df_inputs(store: ArtifactStore, parent: ArtifactRef) -> tuple[Art
                 raise ContractError(msg)
             sources[source] = ref
         else:
-            pending.extend(ArtifactRef(**value) for value in manifest["inputs"])
+            if metadata.get("processing_role") == "corpus_view":
+                view_source = metadata["view_source_id"]
+                if selected_source is not None and selected_source != view_source:
+                    continue
+                selected_source = view_source
+            pending.extend((ArtifactRef(**value), selected_source) for value in manifest["inputs"])
     if not sources:
         msg = "No certified normalized source layout is available for Marin DF; cleaned/deduplicated text cannot substitute for it"
         raise ContractError(msg)

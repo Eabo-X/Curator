@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ import pyarrow.parquet as pq
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import BinaryIO
 
 from .contracts import (
     L3_ATTRIBUTE_COLUMNS,
@@ -216,7 +218,30 @@ class Snapshot:
         self.attempt_id = attempt_id
         self.work = work
         self.counts: dict[str, int] = {}
+        self._next_parts: dict[str, int] = {}
         self._closed = False
+
+    @contextmanager
+    def _partition_output(self, channel: str) -> Iterator[tuple[Path, BinaryIO]]:
+        """Allocate shards for this coordinator; concurrent writers are not supported."""
+        created_path = None
+        try:
+            folder = self.work / channel
+            folder.mkdir(exist_ok=True)
+            part = self._next_parts.get(channel)
+            if part is None:
+                part = len(list(folder.glob("*.parquet")))
+            path = folder / f"part-{part:06d}.parquet"
+            with path.open("xb") as writer:
+                created_path = path
+                yield path, writer
+        except BaseException:
+            self._next_parts.pop(channel, None)
+            if created_path is not None:
+                created_path.unlink(missing_ok=True)
+            raise
+        else:
+            self._next_parts[channel] = part + 1
 
     def write_rows(self, channel: str, rows: list[dict[str, Any]]) -> None:
         if self._closed or channel not in CHANNELS:
@@ -225,13 +250,8 @@ class Snapshot:
         table = table_from_rows(rows)
         if channel == "data" and "text" in table.column_names:
             validate_tracing_columns(table)
-        folder = self.work / channel
-        folder.mkdir(exist_ok=True)
-        part = len(list(folder.glob("*.parquet")))
-        path = folder / f"part-{part:06d}.parquet"
-        if path.exists():
-            raise FileExistsError(path)
-        pq.write_table(table, path, compression="zstd")
+        with self._partition_output(channel) as (_, writer):
+            pq.write_table(table, writer, compression="zstd")
         self.counts[channel] = self.counts.get(channel, 0) + table.num_rows
 
     def copy_raw(self, source: Path, relative_name: str, expected_sha256: str) -> None:
@@ -252,7 +272,7 @@ class Snapshot:
             msg = f"Source changed during snapshot: {source}"
             raise ContractError(msg)
 
-    def import_parquet(self, channel: str, source: Path, expected_sha256: str) -> None:
+    def import_parquet(self, channel: str, source: Path, expected_sha256: str) -> Path:
         if self._closed or channel not in CHANNELS or file_sha256(source) != expected_sha256:
             msg = "Cannot adopt an invalid fragment or write a closed snapshot"
             raise ContractError(msg)
@@ -262,18 +282,20 @@ class Snapshot:
             if not {"text", "input_ids"} & names:
                 msg = "A document fragment needs text or tokenized input_ids"
                 raise ContractError(msg)
-            validate_tracing_columns(parquet.read(columns=sorted(PROTECTED_COLUMNS & names)))
-        folder = self.work / channel
-        folder.mkdir(exist_ok=True)
-        target = folder / f"part-{len(list(folder.glob('*.parquet'))):06d}.parquet"
-        with source.open("rb") as reader, target.open("xb") as writer:
-            shutil.copyfileobj(reader, writer)
-            writer.flush()
-            os.fsync(writer.fileno())
-        if file_sha256(target) != expected_sha256:
-            msg = "Fragment changed while copying"
-            raise ContractError(msg)
+            columns = sorted(PROTECTED_COLUMNS & names)
+            validate_tracing_columns(pa.Table.from_batches([], schema=parquet.schema_arrow).select(columns))
+            for batch in parquet.iter_batches(columns=columns, batch_size=1024):
+                validate_tracing_columns(pa.Table.from_batches([batch]))
+        with self._partition_output(channel) as (target, writer):
+            with source.open("rb") as reader:
+                shutil.copyfileobj(reader, writer)
+                writer.flush()
+                os.fsync(writer.fileno())
+            if file_sha256(target) != expected_sha256:
+                msg = "Fragment changed while copying"
+                raise ContractError(msg)
         self.counts[channel] = self.counts.get(channel, 0) + parquet.metadata.num_rows
+        return target
 
     def _validate_storage(self, metadata: dict[str, Any]) -> None:
         for channel in CHANNELS:
@@ -288,6 +310,11 @@ class Snapshot:
     def _validate_levels(self, metadata: dict[str, Any]) -> None:
         self._validate_storage(metadata)
         kind = metadata.get("artifact_kind", "corpus")
+        if kind == "handoff":
+            from .handoffs import validate_handoff
+
+            validate_handoff(self, metadata)
+            return
         if kind == "report":
             from .reports import validate_report
 
@@ -297,7 +324,7 @@ class Snapshot:
             self._validate_attribute_artifact(metadata)
             return
         if kind != "corpus":
-            msg = "An artifact must declare corpus, attributes or report kind"
+            msg = "An artifact must declare corpus, attributes, report or handoff kind"
             raise ContractError(msg)
         validate_level_metadata(metadata)
         if metadata["level"] == "L0":
@@ -573,9 +600,11 @@ class Snapshot:
                 stream.write(canonical_json(item) + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
-        primary_prefixes = {"attributes": ("attributes/",), "report": ("reports/",)}.get(
-            metadata.get("artifact_kind"), ("data/", "raw/")
-        )
+        primary_prefixes = {
+            "attributes": ("attributes/",),
+            "report": ("reports/",),
+            "handoff": ("reports/", "attributes/"),
+        }.get(metadata.get("artifact_kind"), ("data/", "raw/"))
         logical_files = [item for item in inventory if item["path"].startswith(primary_prefixes)]
         manifest = {
             "schema_version": "1.0",

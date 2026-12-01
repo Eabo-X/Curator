@@ -84,7 +84,7 @@ Ray 的 session/socket 路径还受 Linux Unix socket 路径长度上限约束�
 | 极大重复簇 | 按 Marin 上限和候选规则处理，保存 fallback、截断与未决记录；不因 worker 变多就改候选上限、代表顺序或把超限簇当 singleton。 |
 | 全局验收与 join | 原始 cohort、保留/排除、exact/fuzzy/decontam 证据需分区反连接、全局唯一键与数量守恒验证；不能用抽样校验或局部去重代替。 |
 | 公共 eval 索引 | 冻结相同 eval、提取版本、DF 策略和 Bloom；按阶段/worker 复用只读索引。并行索引构建要保留逐输入完成证据、self-match 和全局 feature 合并。 |
-| 文件与索引 I/O | PR #1 的批量列校验与来源更新规划、PR #3 的按来源流式分片/磁盘索引可作为接入基础；它们尚未合入当前主线，必须先适配现有发布契约。 |
+| 文件与索引 I/O | 已整合批量列校验、来源更新规划、按来源分片和磁盘身份索引；source view 继承真实父记录与验收，交接清单不授予层级。工程参数在阶段② `artifact_io`。正文拆分为一次全量读批，前后仍保留父产物完整性检查；发布层仍有有界 cohort，尚未达到 TB 级分布式验收。 |
 
 完成上述接线并做 Linux/Ray/实际数据验证以前，不能把当前 smoke/reference 结果写成“TB 级 L0 → L2 已验证”。
 

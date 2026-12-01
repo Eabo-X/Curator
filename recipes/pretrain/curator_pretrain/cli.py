@@ -12,14 +12,30 @@ from .artifacts import ArtifactStore
 from .config import RECIPE_DIR, load_config
 from .eval_catalog import DEFAULT_CATALOG, catalog_status, check_eval_manifest, manifest_template
 from .extensions import component_catalog
+from .incremental import build_update_plan
 from .pipeline import MainPipeline
 from .queries import compare_artifacts, trace_record
 from .validation import CHECKS, main_pipeline_plan, validation_plan
 
 
+def _handoff_parsers(commands: argparse._SubParsersAction) -> None:
+    pool_import = commands.add_parser(
+        "import-pool", help="Check external handoff evidence without bypassing layer gates"
+    )
+    pool_import.add_argument("--root", type=Path, required=True)
+    pool_import.add_argument("--manifest", type=Path, required=True)
+    pool_import.add_argument("--resume-run-id")
+    update = commands.add_parser(
+        "plan-update", help="Compare source files with a previous plan; do not execute or reuse stage outputs"
+    )
+    update.add_argument("--config", type=Path, required=True)
+    update.add_argument("--previous-plan", type=Path, help="JSON output saved from an earlier plan-update")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="curator-pretrain")
     commands = parser.add_subparsers(dest="command", required=True)
+    _handoff_parsers(commands)
     scale = commands.add_parser(
         "scale-plan", help="Inspect Parquet layout and current scale blockers without running jobs"
     )
@@ -89,6 +105,11 @@ def _parser() -> argparse.ArgumentParser:
     validation = commands.add_parser("validation-plan", help="Print the required checks; never marks them passed")
     validation.add_argument("--kind", choices=sorted(CHECKS), required=True)
     validation.add_argument("--eval-manifest")
+    _eval_parsers(commands)
+    return parser
+
+
+def _eval_parsers(commands: argparse._SubParsersAction) -> None:
     catalog = commands.add_parser(
         "eval-catalog", help="Show the required union inventory without loading evaluation samples"
     )
@@ -101,7 +122,6 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser("eval-check", help="Check full union scope, actual Parquet bytes and counts")
     check.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
     check.add_argument("--manifest", required=True)
-    return parser
 
 
 def _write_eval_template(args: argparse.Namespace) -> dict:
@@ -163,6 +183,10 @@ def _preflight_command(args: argparse.Namespace) -> dict:
 def _command(args: argparse.Namespace) -> dict:
     from .scaling import scale_plan
 
+    if args.command == "import-pool":
+        from .pool_import import import_pool
+
+        return import_pool(args.root, args.manifest, args.resume_run_id)
     readers = {
         "scale-plan": lambda: scale_plan(
             load_config(args.config), footer_workers=args.footer_workers, file_details=args.file_details
@@ -177,6 +201,10 @@ def _command(args: argparse.Namespace) -> dict:
         "validation-plan": lambda: validation_plan(args.kind, args.eval_manifest),
         "components": lambda: component_catalog(
             load_config(args.config, check_files=False, require_sources=False), RECIPE_DIR
+        ),
+        "plan-update": lambda: build_update_plan(
+            load_config(args.config, require_sources=False),
+            json.loads(args.previous_plan.read_text(encoding="utf-8")) if args.previous_plan else None,
         ),
     }
     return readers[args.command]() if args.command in readers else _pipeline_command(args)
