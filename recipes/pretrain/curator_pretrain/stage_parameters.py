@@ -18,7 +18,7 @@ STAGE_FILES = {
 }
 STAGE_SECTIONS = {
     "normalize": {"normalize", "reader", "execution", "limits"},
-    "clean": {"dedup", "decontamination", "rules", "eval_reference"},
+    "clean": {"dedup", "decontamination", "rules", "eval_reference", "artifact_io"},
     "quality": {"quality", "domains"},
     "mix": {"tokenization", "mix", "scheduling"},
 }

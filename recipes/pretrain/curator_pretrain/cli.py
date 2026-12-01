@@ -18,13 +18,24 @@ from .queries import compare_artifacts, trace_record
 from .validation import CHECKS, main_pipeline_plan, validation_plan
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="curator-pretrain")
-    commands = parser.add_subparsers(dest="command", required=True)
-    pool_import = commands.add_parser("import-pool", help="Check external handoff evidence without bypassing layer gates")
+def _handoff_parsers(commands: argparse._SubParsersAction) -> None:
+    pool_import = commands.add_parser(
+        "import-pool", help="Check external handoff evidence without bypassing layer gates"
+    )
     pool_import.add_argument("--root", type=Path, required=True)
     pool_import.add_argument("--manifest", type=Path, required=True)
     pool_import.add_argument("--resume-run-id")
+    update = commands.add_parser(
+        "plan-update", help="Compare source files with a previous plan; do not execute or reuse stage outputs"
+    )
+    update.add_argument("--config", type=Path, required=True)
+    update.add_argument("--previous-plan", type=Path, help="JSON output saved from an earlier plan-update")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="curator-pretrain")
+    commands = parser.add_subparsers(dest="command", required=True)
+    _handoff_parsers(commands)
     scale = commands.add_parser(
         "scale-plan", help="Inspect Parquet layout and current scale blockers without running jobs"
     )
@@ -62,11 +73,6 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="Plan from a sealed normalized L1 artifact ID; repeat for multiple inputs",
     )
-    update = commands.add_parser(
-        "plan-update", help="Compare source files with a previous plan; do not execute or reuse stage outputs"
-    )
-    update.add_argument("--config", type=Path, required=True)
-    update.add_argument("--previous-plan", type=Path, help="JSON output saved from an earlier plan-update")
     run = commands.add_parser("run", help="Execute the NeMo-native L0/L1/dedup/decontam composition on Linux")
     run.add_argument("--config", type=Path, required=True)
     run.add_argument("--until", choices=["ingest", "normalize", "clean", "dedup", "decontam"], default="clean")
@@ -99,6 +105,11 @@ def _parser() -> argparse.ArgumentParser:
     validation = commands.add_parser("validation-plan", help="Print the required checks; never marks them passed")
     validation.add_argument("--kind", choices=sorted(CHECKS), required=True)
     validation.add_argument("--eval-manifest")
+    _eval_parsers(commands)
+    return parser
+
+
+def _eval_parsers(commands: argparse._SubParsersAction) -> None:
     catalog = commands.add_parser(
         "eval-catalog", help="Show the required union inventory without loading evaluation samples"
     )
@@ -111,7 +122,6 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser("eval-check", help="Check full union scope, actual Parquet bytes and counts")
     check.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
     check.add_argument("--manifest", required=True)
-    return parser
 
 
 def _write_eval_template(args: argparse.Namespace) -> dict:

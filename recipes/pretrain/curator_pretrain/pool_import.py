@@ -15,18 +15,22 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from .artifact_io import io_parameters, validate_io
 from .artifacts import ArtifactStore, _json_new, capture_code, code_identity, digest_bytes, validate_tracing_columns
 from .config import RECIPE_DIR, REPOSITORY
 from .contracts import (
     PROTECTED_COLUMNS,
     ArtifactRef,
     ContractError,
+    assert_level,
     canonical_json,
     digest,
     file_sha256,
     require_eval,
     validate_id,
 )
+from .handoffs import publish_control, require_corpus
+from .source_adapter import source_inventory
 from .workflow_artifacts import (
     _check_schema,
     _check_text_nulls,
@@ -114,6 +118,9 @@ def _experiment(value: object, label: str) -> dict[str, Any]:
 
 
 def _json(path: Path, expected_sha256: str | None = None) -> dict[str, Any]:
+    _require(
+        path.stat().st_size <= io_parameters()["max_evidence_bytes"], "Import JSON exceeds the evidence byte budget"
+    )
     payload = path.read_bytes()
     if expected_sha256 is not None:
         _require(digest_bytes(payload) == expected_sha256, f"Import input changed before JSON parsing: {path}")
@@ -144,11 +151,10 @@ def _evidence(value: object, folder: Path) -> dict[str, Any]:
 
 def _evaluation(path: Path) -> str:
     checksum = file_sha256(path)
-    payload = _json(path, checksum)
+    _json(path, checksum)
     verified = require_eval(str(path))
     _require(
-        verified["manifest_sha256"] == checksum
-        and {key: value for key, value in verified.items() if key != "manifest_sha256"} == payload,
+        verified["manifest_sha256"] == checksum and file_sha256(path) == checksum,
         "Evaluation manifest changed during verification",
     )
     return checksum
@@ -214,7 +220,14 @@ def _report(value: dict[str, Any], identity: str, eval_sha: str) -> None:
 
 def _candidate(value: object, folder: Path, eval_sha: str) -> dict[str, Any]:
     result = _object(
-        value, {"source_id", "revision", "documents", "decontamination", "evaluation", "decision"}, "candidate"
+        value,
+        {"source_id", "revision", "documents", "decontamination", "evaluation", "decision", "data_types", "language"},
+        "candidate",
+    )
+    assert_level("L0", result.get("data_types", ["other"]))
+    _require(
+        result.get("language") is None or (isinstance(result["language"], str) and bool(result["language"])),
+        "Candidate language must be a nonempty string or null",
     )
     for name in ("source_id", "revision"):
         _require(
@@ -281,7 +294,9 @@ def load_import_manifest(path: Path) -> dict[str, Any]:
     path = path.expanduser().resolve(strict=True)
     checksum = file_sha256(path)
     value = _object(
-        _json(path, checksum), {"schema_version", "eval_manifest", "candidates", "previous_pool"}, "import manifest"
+        _json(path, checksum),
+        {"schema_version", "eval_manifest", "candidates", "previous_pool", "artifact_io"},
+        "import manifest",
     )
     _require(value.get("schema_version") == "1.0", "Import requires schema_version 1.0")
     _require(
@@ -292,9 +307,12 @@ def load_import_manifest(path: Path) -> dict[str, Any]:
     eval_sha = _evaluation(evaluation)
     candidates = value.get("candidates")
     _require(isinstance(candidates, list) and bool(candidates), "Import needs at least one candidate")
+    overrides = value.get("artifact_io", {})
+    _require(isinstance(overrides, dict), "Import artifact_io must be an object")
     result = {
         "schema_version": "1.0",
         "manifest": {"path": str(path), "sha256": checksum},
+        "artifact_io": validate_io({**io_parameters(), **overrides}),
         "eval_manifest": str(evaluation),
         "eval_manifest_sha256": eval_sha,
         "previous_pool": _artifact(value.get("previous_pool"), "previous_pool"),
@@ -325,6 +343,20 @@ def _check_document(path: Path, source_id: str, revision: str) -> None:
                 and pc.all(pc.equal(table["trace_source_revision"], revision)).as_py() is not False,
                 "Imported documents contain a different source revision",
             )
+
+
+def _copy_evidence(snapshot: Snapshot, entry: dict[str, Any]) -> None:
+    path = Path(entry["path"])
+    _require(
+        path.stat().st_size <= io_parameters(snapshot)["max_evidence_bytes"],
+        "External evidence exceeds artifact_io.max_evidence_bytes",
+    )
+    payload = path.read_bytes()
+    _require(
+        digest_bytes(payload) == entry["sha256"] and file_sha256(path) == entry["sha256"],
+        "External evidence changed during import",
+    )
+    snapshot.write_rows("attributes", [{"original_name": path.name, "sha256": entry["sha256"], "payload": payload}])
 
 
 class _ImportRun:
@@ -364,6 +396,8 @@ class _ImportRun:
             return ref
         snapshot = self.store.start_attempt(app)
         metadata = callback(snapshot)
+        if metadata.get("level") != "L0" and metadata.get("artifact_kind") != "handoff":
+            metadata = publish_control(snapshot, metadata)
         for ref in inputs:
             self.store.verify(ref)
         return snapshot.commit({**metadata, "execution_mode": "external_pool_import"})
@@ -373,14 +407,16 @@ class _ImportRun:
         if "artifact_ref" in document:
             ref = ArtifactRef(**document["artifact_ref"])
             manifest = self.store.verify(ref)
+            require_corpus(self.store, ref)
             _require(
                 manifest["metadata"].get("decontamination_status") == "completed"
-                and manifest["metadata"].get("eval_manifest_sha256") == self.config["eval_manifest_sha256"],
+                and manifest["metadata"].get("evaluation_manifest_sha256") == self.config["eval_manifest_sha256"],
                 "Existing documents lack matching decontamination evidence",
             )
             _require(
                 manifest["metadata"].get("source_id") == candidate["source_id"]
-                and manifest["metadata"].get("source_revision") == candidate["revision"],
+                and manifest["metadata"].get("source_revision", manifest["metadata"].get("revision"))
+                == candidate["revision"],
                 "Existing documents must retain their sealed source and revision",
             )
             for path in sorted((self.store.root / ref.relative_path / "data").glob("*.parquet")):
@@ -388,21 +424,34 @@ class _ImportRun:
             return ref
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
-            for item in document["files"]:
-                path = Path(item["path"])
-                _check_document(path, candidate["source_id"], candidate["revision"])
-                snapshot.import_parquet("data", path, item["sha256"])
-            _require(snapshot.counts.get("data", 0) > 0, "Cannot import an empty candidate")
-            proof = candidate["decontamination"]
-            snapshot.copy_raw(Path(proof["file"]["path"]), "decontamination.json", proof["file"]["sha256"])
+            source = {
+                "source_id": candidate["source_id"],
+                "revision": candidate["revision"],
+                "files": sorted(item["path"] for item in document["files"]),
+            }
+            inventory = source_inventory(source)
+            expected = {item["path"]: item for item in document["files"]}
+            for item, filename in zip(inventory, source["files"], strict=True):
+                _require(
+                    item["sha256"] == expected[filename]["sha256"] and item["bytes"] == expected[filename]["bytes"],
+                    "External document bytes changed after the handoff manifest was checked",
+                )
+                snapshot.copy_raw(Path(filename), f"{item['file_order']:06d}-{item['name']}", item["sha256"])
             return {
-                "workflow_kind": "documents",
+                "level": "L0",
+                "files": inventory,
+                "revision": candidate["revision"],
+                "source_snapshot_id": "snapshot_"
+                + digest({"source": source["source_id"], "revision": source["revision"], "files": inventory}),
+                "data_types": candidate.get("data_types", ["other"]),
+                "language": candidate.get("language"),
+                "role": "training",
+                "actual_input_paths": source["files"],
+                "upstream_level": None,
+                "external_level_claim": "unverified_external_curation",
                 "source_id": candidate["source_id"],
                 "source_revision": candidate["revision"],
                 "external_candidate_digest": candidate["candidate_digest"],
-                "decontamination_status": "completed",
-                "eval_manifest_sha256": self.config["eval_manifest_sha256"],
-                "decontamination_policy_version": proof["payload"]["policy_version"],
                 "eligible_for_training": False,
                 "evidence_origin": "external",
             }
@@ -422,11 +471,9 @@ class _ImportRun:
             return ref
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
-            snapshot.copy_raw(Path(report["file"]["path"]), "external-evaluation.json", report["file"]["sha256"])
-            for index, item in enumerate(report["evidence_files"]):
-                snapshot.copy_raw(
-                    Path(item["path"]), f"evidence/{index:06d}-{Path(item['path']).name}", item["sha256"]
-                )
+            _copy_evidence(snapshot, report["file"])
+            for _index, item in enumerate(report["evidence_files"]):
+                _copy_evidence(snapshot, item)
             payload = report["payload"]
             return {
                 "workflow_kind": "evaluation",
@@ -460,7 +507,7 @@ class _ImportRun:
             return ref
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
-            snapshot.copy_raw(Path(decision["file"]["path"]), "external-decision.json", decision["file"]["sha256"])
+            _copy_evidence(snapshot, decision["file"])
             return {
                 "workflow_kind": "decision",
                 "candidate_artifact_id": document.artifact_id,
@@ -503,19 +550,36 @@ class _ImportRun:
             self.store.event(self.run_id, "pool_import_completed", result=result)
             return result
 
-    def _run(self) -> dict[str, Any]:
-        def record(snapshot: Snapshot) -> dict[str, Any]:
-            source = self.config["manifest"]
-            snapshot.copy_raw(Path(source["path"]), "import-manifest.json", source["sha256"])
-            snapshot.copy_raw(
-                Path(self.config["eval_manifest"]), "evaluation-manifest.json", self.config["eval_manifest_sha256"]
-            )
-            return {
-                "workflow_kind": "external_import_evidence",
-                "eval_manifest_sha256": self.config["eval_manifest_sha256"],
-            }
+    def _record_evidence(self, snapshot: Snapshot) -> dict[str, Any]:
+        _copy_evidence(snapshot, self.config["manifest"])
+        _copy_evidence(snapshot, {"path": self.config["eval_manifest"], "sha256": self.config["eval_manifest_sha256"]})
+        for candidate in self.config["candidates"]:
+            for name in ("decontamination", "evaluation", "decision"):
+                item = candidate.get(name, {})
+                if "file" in item:
+                    _copy_evidence(snapshot, item["file"])
+                for extra in item.get("evidence_files", []):
+                    _copy_evidence(snapshot, extra)
+        return {
+            "workflow_kind": "external_import_evidence",
+            "eval_manifest_sha256": self.config["eval_manifest_sha256"],
+        }
 
-        evidence = self.operation("import_manifest", (), record)
+    def _run(self) -> dict[str, Any]:
+        evidence = self.operation("import_manifest", (), self._record_evidence)
+        if any("files" in candidate["documents"] for candidate in self.config["candidates"]):
+            documents = [self.document(candidate, evidence) for candidate in self.config["candidates"]]
+            return {
+                "pipeline_run_id": self.run_id,
+                "status": "l0_imported_processing_required",
+                "execution_mode": "external_pool_import",
+                "artifacts": [ref.to_dict() for ref in documents],
+                "evidence": evidence.to_dict(),
+                "experiments_executed": False,
+                "eligible_for_training": False,
+                "next_steps": ["source_recipe_and_normalize", "fixed_pool_dedup", "sealed_eval_decontamination"],
+                "previous_pool_unchanged": True,
+            }
         previous = ArtifactRef(**self.config["previous_pool"]) if self.config["previous_pool"] else None
         inherited: tuple[ArtifactRef, ...] = ()
         if previous:
@@ -524,7 +588,7 @@ class _ImportRun:
             for item in prior["documents"]:
                 metadata = self.store.verify(ArtifactRef(**item))["metadata"]
                 _require(
-                    metadata.get("eval_manifest_sha256") == self.config["eval_manifest_sha256"],
+                    metadata.get("evaluation_manifest_sha256") == self.config["eval_manifest_sha256"],
                     "Previous Pool uses different decontamination evidence",
                 )
                 for candidate in self.config["candidates"]:

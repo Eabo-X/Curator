@@ -16,7 +16,7 @@
 | `level` | `L0` 至 `L4` 的处理完成等级，系统生成。独立属性和报告不授予等级。 |
 | `level_schema_version` | 等级语义版本，当前 `2.0`；正文与 metadata 一致。 |
 | `publication_schema_version` | 提交检查版本，当前 `1.1`，由 Snapshot 写入；用于区别旧的字符串声明和当前实际依赖检查。 |
-| `artifact_kind` | `corpus` 为分级语料，`attributes` 为记录属性，`report` 为政策/映射/验证表；省略时按 `corpus`。 |
+| `artifact_kind` | `corpus` 为分级语料，`attributes` 为记录属性，`report` 为政策/映射/验证表，`handoff` 为无层级的外部交接、curation Pool 引用或逐文档追踪清单；省略时按 `corpus`。 |
 | `data_types` | 非空类型列表：`web/code/math/synthetic/long_context/reasoning/agentic/other`，可以多选；既不是质量桶，也不是语义 domain。当前来源配置赋给该来源全部记录，混合来源需拆成可说明的配置或增加通用逐条 Adapter。 |
 | `language` | 语种字符串，如 `zh/en`；未知显式为 `null`，不能猜测。当前配置不是自动语言识别，修改分类规则须版本化。 |
 | `eligible_for_training` | 正式训练准入布尔状态，当前只能为 `false`；技术等级高不代表已进入训练。 |
@@ -95,6 +95,8 @@ L0 保留上游原始格式和字节：JSONL、WARC、Parquet、压缩包等均�
 ## L3：同一 L2 的评分与聚类完整合并
 
 **准备属性**：正文 L2 不改写。评分结果用 `artifact_kind=attributes, attribute_kind=quality`；域结果用 `attribute_kind=domains`。两者均有 `input_level=L2, target_level=L3, l2_parent_artifact_id`，且不写 `level`。`processing_state=partial` 可以保存子集；只有覆盖同一完整 L2 的属性才可以写 `completed` 并用于 L3 合并。
+
+逐文档域/索引追踪清单另用 `artifact_kind=handoff`，其 Parquet 控制表不授予层级，也不能替代上述属性与政策报告。来源拆分 view 必须逐条保持父记录、原层级和完整一对一 lineage；外部文件不能靠交接批准提前成为 L2。接口边界见[逐文档溯源](DOMAIN_INDEX_PROVENANCE.md)和 README 的外部交接说明。
 
 **数据集级标签**：继承 L2 去重/去污证据，增加 `l2_parent_artifact_id`、`quality_attributes_artifact_id`、`domain_attributes_artifact_id`；评分与聚类状态同时为 `completed`。`quality_policy_artifact_id` 指向真实质量政策报告；`domain_mapping_artifact_id` 指向真实的细簇→20 域映射报告。它们必须在实际输入依赖中，不能只是手填字符串。
 

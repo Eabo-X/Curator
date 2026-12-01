@@ -504,6 +504,79 @@ def _normalization_order(snapshot: Snapshot, metadata: dict[str, Any], data: dic
     )
 
 
+def _corpus_view(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) -> None:
+    parent, manifest = _consumed(
+        proofs, metadata.get("view_parent_artifact_id"), "A corpus view needs its exact parent"
+    )
+    require(parent in snapshot.application.inputs, "A corpus view must directly consume its parent")
+    original = manifest["metadata"]
+    overrides = {
+        "source_id",
+        "source_revision",
+        "records",
+        "processing_role",
+        "partition_artifact_id",
+        "partition_application_id",
+        "partition_attempt_id",
+        "coordinator_record_limit",
+        "identity_index",
+        "view_parent_artifact_id",
+        "view_source_id",
+        "artifact_io",
+    }
+    require(
+        original.get("artifact_kind", "corpus") == "corpus"
+        and original.get("publication_schema_version") == PUBLICATION_SCHEMA_VERSION
+        and all(metadata.get(key) == value for key, value in original.items() if key not in overrides)
+        and isinstance(metadata.get("view_source_id"), str)
+        and bool(metadata["view_source_id"]),
+        "A view cannot change its parent's level, representation, policy or acceptance evidence",
+    )
+    schemas = [
+        pq.read_schema(path).remove_metadata()
+        for path in (snapshot.store.root / parent.relative_path / "data").glob("*.parquet")
+    ]
+    require(
+        all(
+            any(pq.read_schema(path).remove_metadata().equals(schema) for schema in schemas)
+            for path in (snapshot.work / "data").glob("*.parquet")
+        ),
+        "A source view must preserve Arrow column types",
+    )
+    edges = rows_in(snapshot, "lineage")
+    require(
+        metadata.get("source_id") == metadata["view_source_id"]
+        and len(edges) == len(data)
+        and {edge.get("output_record_id") for edge in edges} == set(data)
+        and all(
+            edge.get("input_artifact_id") == parent.artifact_id
+            and edge.get("output_artifact_id") == snapshot.application.artifact_id
+            and edge.get("input_record_id") == edge.get("output_record_id")
+            and edge.get("relation") == "derived_from"
+            and edge.get("output_role") == "data"
+            for edge in edges
+        ),
+        "A source view must preserve complete one-to-one lineage to its parent",
+    )
+    checker = getattr(snapshot.store, "_validate_source_view", None)
+    if checker is not None:
+        checker(parent, metadata["view_source_id"], data)
+        return
+    expected = {
+        row["trace_record_id"]: row
+        for row in snapshot.store.read_rows(parent)
+        if row["trace_source_id"] == metadata["view_source_id"]
+    }
+    require(set(data) == set(expected), "A source view must contain the entire selected source exactly once")
+    from .handoffs import row_fingerprint
+
+    require(
+        all(row_fingerprint(row) == row_fingerprint(expected[key]) for key, row in data.items()),
+        "A corpus view cannot alter any row",
+    )
+    snapshot.store.verify(parent)
+
+
 def validate_publication(snapshot: Snapshot, metadata: dict[str, Any]) -> None:
     require(
         metadata.get("publication_schema_version") == PUBLICATION_SCHEMA_VERSION, "Unknown layer publication schema"
@@ -518,6 +591,13 @@ def validate_publication(snapshot: Snapshot, metadata: dict[str, Any]) -> None:
         _raw(snapshot, metadata)
         return
     data = _keyed(rows_in(snapshot))
+    if metadata.get("processing_role") == "corpus_view":
+        refs = [
+            ref for ref in snapshot.application.inputs if ref.artifact_id == metadata.get("view_parent_artifact_id")
+        ]
+        require(len(refs) == 1, "A source view must consume its exact frozen parent")
+        _corpus_view(snapshot, metadata, data, {refs[0].artifact_id: (refs[0], snapshot.store.verify(refs[0]))})
+        return
     proofs = ancestors(snapshot)
     pending_map = metadata["level"] == "L1" and metadata.get("processing_role") == "record_map"
     _origins(

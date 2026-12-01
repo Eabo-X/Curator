@@ -1,13 +1,27 @@
-# 从冻结 Pool 追踪到 Megatron token 区间
+# 域与索引的逐文档溯源接口
 
-分域与分词各自创建一个 `ArtifactStore` application，在对应的 `Snapshot.work` 下写入产物。下面的两个 CPU 函数在调用 `snapshot.commit(metadata)` 之前校验文件、写入映射并更新传入的 metadata。遇到校验异常时，丢弃本次 attempt，修复输入后开启新的 attempt。
+这两个接口接收外部执行器的结果，复用 `Snapshot` 校验与提交，不运行聚类、Qwen 分词或训练。映射产物是无 `level` 的 `artifact_kind=handoff`；不能靠映射把 L2 升为 L3，也不授予训练资格。
 
-| 交接点 | 生成端写入 | 校验后产出 |
+| 边界 | 输入与关键调用 | 封存结果 |
 | --- | --- | --- |
-| 分域、裁剪完成 | `raw/assignments/*.parquet`，每条保留文档一行，含字符串 `trace_record_id`、`domain_id` | `raw/domain_documents.parquet`，记录域、来源、来源快照、可用的来源版本和正文 artifact ID |
-| 域索引写完 | 每域的 `<prefix>.bin`、`<prefix>.idx` 和 `<prefix>.documents.parquet`。最后一个文件由写入端按最终索引中的文档顺序记录字符串 `trace_record_id` | `raw/indexed_documents.parquet`，在分域映射上增加域内从零起算的 `document_index`、`token_start`、`token_count` |
+| 域分配 | `publish_domain_map(metadata, snapshot, pool_ref)`；直接消费经过当前 L2 及以上边界的冻结 curation Pool；Adapter 临时交付 `raw/assignments/*.parquet`，每行含字符串 `trace_record_id`、`domain_id` | 关联实际来源、快照、revision 与正文 artifact ID，写入 `attributes/*.parquet`；原 assignment 也封存为属性表。临时 `raw/` 在提交前移除。 |
+| 训练缓存关联 | `publish_index_map(metadata, snapshot, domains_ref)`；直接消费同一 Pool、分配映射、**联合 L3 正文和从它派生的 Qwen L3 token 表**，以及外部缓存 | 验证二进制索引、顺序清单及实际 token 内容，输出含文档位置与来源的 Parquet 属性表和 Parquet 控制表。 |
 
-1. 分域 application 的 inputs 包含冻结 Pool 的完整 `ArtifactRef`。Pool 的 `metadata.documents` 列出正文 artifact 引用，每份正文的 `data/*.parquet` 提供文档 ID、来源和来源快照。调用 `publish_domain_map(metadata, snapshot, pool_ref)`。metadata 提供 `pool_artifact_id` 和实际 `pruned_documents`（默认零），如需限制域数可传关键字参数 `expected_domains`。
-2. 分词 application 的 inputs 包含同一 Pool 与前一步提交的分域 artifact。调用 `publish_index_map(metadata, snapshot, domains_ref)`。metadata 提供 `pool_artifact_id`、`domain_mapping_artifact_id` 和 `domains` 列表，每项形如 `{"domain_id": "math", "prefix": "raw/math", "token_count": 128}`。区间为域内半开 token 区间，起点加长度得到终点。空文档可有零长度，一个索引文档也可包含多个 sequence。
+域映射的 `pool_artifact_id` 是直接输入 Pool 的产物 ID。`domain_ids` 为最终 **20 个不同、非空字符串域身份**；省略时从完整分配推导。`pruned_documents` 是该 Pool 中未保留的实际文档数，默认 0；有裁剪必须准确填写。重复、未知或多次分配的文档均拒绝。`expected_domains` 可省略或设 20。主线的细簇到最终域政策仍使用独立 `domain_mapping` 报告，不由该表替代。
 
-两个函数都在 `curator_pretrain.workflow_mapping` 中。独立检查域库存可调用 `curator_pretrain.workflow_index.read_domain_index(prefix, expected_tokens)`。它支持本仓库 NeMo writer 的 MMIDIDX v1 文本格式（uint16、int32），从索引长度、指针、文档边界和二进制文件大小核对库存。token 值和训练时实际消耗的 token 数需要在训练侧核验；同域内 ID 与正文的对应关系取决于写入端准确记录最终顺序。
+索引映射需填写以下绑定：
+
+| 字段 | 定义与规则 |
+| --- | --- |
+| `pool_artifact_id` | 与域分配相同、作为直接输入的冻结 Pool ID。 |
+| `document_domain_map_artifact_id` | 上一步逐文档分配 handoff 的 ID；区别于主线 `domain_mapping_artifact_id`（细簇到 20 域的政策报告）。 |
+| `text_parent_artifact_id` | 已通过联合评分、聚类验收的 L3 正文，必须作为直接输入。 |
+| `tokenized_parent_artifact_id` | 上述正文派生的 Qwen L3 token 表，必须作为直接输入；tokenizer、revision 和域政策不能被索引 metadata 覆盖。 |
+| `cache_root` | 已存在的绝对外部缓存目录，不得位于正式 `artifacts/`、`sources/` 或 attempt 内；正式数据仍为 Parquet。 |
+| `domains` | 每域一项，含 `domain_id`、`prefix`、`token_count`；域名和前缀不得重复，最终覆盖全部保留文档。 |
+| `prefix` | 相对缓存根的规范路径，不带扩展名；禁止绝对路径、`..` 或符号链接逃逸。 |
+| `token_count` | 该域缓存总 token 数，正整数；不是训练实际曝光量。 |
+
+每个前缀同时提供 `.bin`、`.idx`、`.documents.parquet`。最后一项按最终索引顺序保存 `trace_record_id`。CPU 读取器 `read_domain_index(prefix, expected_tokens)` 使用 NeMo writer 的 MMIDIDX v1 约定，支持 uint16、int32，核查 sequence 长度、字节指针、文档边界与库存。一个文档可有多个 sequence 或零长度；`document_index` 从 0 开始，`token_start` 和 `token_count` 定义域内半开区间。
+
+接口将缓存 token IDs 与冻结 L3 token 表逐文档比较，拒绝大小相同而内容不同的缓存；同时验证来源、快照、版本、域归属、完整覆盖及前后 SHA-256。这不验证训练器实际消费或模型效果。批次、磁盘缓存和 sequence 扫描块大小见[阶段②参数](parameters/02-clean-dedup-decontam.md#artifact-io-工程参数)。L3、训练的真实集成仍需独立证据。

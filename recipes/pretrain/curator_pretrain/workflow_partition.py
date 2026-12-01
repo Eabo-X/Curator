@@ -3,10 +3,9 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import tempfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -15,8 +14,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from .artifacts import ArtifactStore, _json_new, table_from_rows, validate_tracing_columns
+from .artifact_io import io_parameters
+from .artifacts import ArtifactStore, table_from_rows, validate_tracing_columns
 from .contracts import PROTECTED_COLUMNS, ArtifactRef, ContractError, digest, file_sha256, new_id
+from .handoffs import publish_control, read_control, require_corpus, row_fingerprint, source_view_metadata
 from .workflow_artifacts import _check_schema, _data_shards, _declared_inputs, _record_bound, _references, _require
 
 if TYPE_CHECKING:
@@ -25,18 +26,27 @@ if TYPE_CHECKING:
 
     from .artifacts import Snapshot
 
-_BATCH_SIZE = 1024
-_SHARD_ROWS = 65_536
-_OPEN_WRITERS = 16
-
 
 class RecordIdentityIndex:
     """Use a bounded SQLite page cache instead of retaining every record ID in Python."""
 
-    def __init__(self, directory: Path, maximum: int | None = None):
+    def __init__(
+        self, directory: Path, maximum: int | None = None, *, track_views: bool = False, cache_kib: int | None = None
+    ):
         self.directory = directory
         self.maximum = maximum
         self.count = 0
+        self.track_views = track_views
+        self._source_counts: Counter[str] = Counter()
+        self.cache_kib = cache_kib if cache_kib is not None else io_parameters()["sqlite_cache_kib"]
+        _require(
+            type(self.cache_kib) is int and self.cache_kib > 0 and type(track_views) is bool,
+            "Identity index cache must use positive KiB and track_views must be boolean",
+        )
+        _require(
+            maximum is None or (type(maximum) is int and maximum > 0),
+            "Identity index maximum must be positive or omitted",
+        )
         self._temporary: tempfile.TemporaryDirectory[str] | None = None
         self._connection: sqlite3.Connection | None = None
 
@@ -47,9 +57,11 @@ class RecordIdentityIndex:
         self._connection.execute("PRAGMA journal_mode=OFF")
         self._connection.execute("PRAGMA synchronous=OFF")
         self._connection.execute("PRAGMA temp_store=FILE")
-        self._connection.execute("PRAGMA cache_size=-16384")
+        self._connection.execute(f"PRAGMA cache_size=-{self.cache_kib}")
         self._connection.execute("PRAGMA mmap_size=0")
-        self._connection.execute("CREATE TABLE identities (record_id TEXT PRIMARY KEY) WITHOUT ROWID")
+        self._connection.execute(
+            "CREATE TABLE identities (record_id TEXT PRIMARY KEY, source_id TEXT, row_hash TEXT) WITHOUT ROWID"
+        )
         return self
 
     def add(self, batch: pa.RecordBatch) -> list[str]:
@@ -60,12 +72,32 @@ class RecordIdentityIndex:
             raise ContractError(msg)
         _require(self._connection is not None, "Record identity index is not open")
         try:
-            self._connection.executemany("INSERT INTO identities VALUES (?)", ((identity,) for identity in identities))
+            rows = (
+                ((row["trace_record_id"], row["trace_source_id"], row_fingerprint(row)) for row in batch.to_pylist())
+                if self.track_views
+                else ((identity, None, None) for identity in identities)
+            )
+            self._connection.executemany("INSERT INTO identities VALUES (?,?,?)", rows)
         except sqlite3.IntegrityError as exc:
             msg = "Document record IDs must be unique across all input shards"
             raise ContractError(msg) from exc
         self.count += len(identities)
+        if self.track_views:
+            self._source_counts.update(batch["trace_source_id"].to_pylist())
         return identities
+
+    def verify_view(self, source_id: str, rows: dict[str, dict]) -> None:
+        _require(
+            self.track_views and self._connection is not None,
+            "Source-view verification needs a live full-record index",
+        )
+        count = self._source_counts[source_id]
+        _require(len(rows) == count, "A source view must cover its complete source cohort")
+        for identity, row in rows.items():
+            expected = self._connection.execute(
+                "SELECT row_hash FROM identities WHERE record_id=? AND source_id=?", (identity, source_id)
+            ).fetchone()
+            _require(expected == (row_fingerprint(row),), "A source view changed its parent record")
 
     def __exit__(
         self, _exc_type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None
@@ -94,8 +126,11 @@ class _TableWriter:
 class LineageWriter:
     """Write lineage batches into bounded shards without keeping a document-ID collection."""
 
-    def __init__(self, snapshot: Snapshot, parent: ArtifactRef, *, shard_rows: int = _SHARD_ROWS):
-        self.snapshot, self.parent, self.shard_rows = snapshot, parent, shard_rows
+    def __init__(self, snapshot: Snapshot, parent: ArtifactRef, *, shard_rows: int | None = None):
+        self.snapshot, self.parent = snapshot, parent
+        self.settings = io_parameters(snapshot)
+        self.shard_rows = self.settings["partition_shard_rows"] if shard_rows is None else shard_rows
+        _require(type(self.shard_rows) is int and self.shard_rows > 0, "Lineage shards need a positive row target")
         self._temporary: tempfile.TemporaryDirectory[str] | None = None
         self._writer: _TableWriter | None = None
 
@@ -127,7 +162,7 @@ class LineageWriter:
                 for identity in identities
             ]
         )
-        for batch in table.to_batches(max_chunksize=_BATCH_SIZE):
+        for batch in table.to_batches(max_chunksize=self.settings["parquet_batch_rows"]):
             if self._writer is None:
                 _require(self._temporary is not None, "Lineage writer is not open")
                 self._writer = _TableWriter(Path(self._temporary.name), table.schema)
@@ -151,25 +186,41 @@ class LineageWriter:
 class _VerifiedParentStore(ArtifactStore):
     """A private, sequential child-creation scope, never installed on the shared store."""
 
-    def __init__(self, store: ArtifactStore, parent: ArtifactRef, manifest: dict[str, Any]):
+    def __init__(
+        self,
+        store: ArtifactStore,
+        parent: ArtifactRef,
+        manifest: dict[str, Any],
+        view_index: RecordIdentityIndex | None = None,
+    ):
         self.root = store.root
         self.parent: ArtifactRef | None = parent
         self.manifest = manifest
+        self.view_index = view_index
 
     def verify(self, ref: ArtifactRef) -> dict[str, Any]:
         if ref == self.parent:
             return self.manifest
         return super().verify(ref)
 
+    def _validate_source_view(self, parent: ArtifactRef, source_id: str, rows: dict[str, dict]) -> None:
+        _require(
+            parent == self.parent and self.view_index is not None, "Source-view index is not bound to this parent"
+        )
+        self.view_index.verify_view(source_id, rows)
+
 
 @contextmanager
-def _verified_parent(store: ArtifactStore, parent: ArtifactRef, manifest: dict[str, Any]) -> Iterator[ArtifactStore]:
-    scoped = _VerifiedParentStore(store, parent, manifest)
+def _verified_parent(
+    store: ArtifactStore, parent: ArtifactRef, manifest: dict[str, Any], view_index: RecordIdentityIndex | None = None
+) -> Iterator[ArtifactStore]:
+    scoped = _VerifiedParentStore(store, parent, manifest, view_index)
     try:
         yield scoped
     finally:
         scoped.parent = None
         scoped.manifest = {}
+        scoped.view_index = None
 
 
 class _SourceWriters:
@@ -226,10 +277,13 @@ class _SourceWriters:
         if "trace_source_revision" in batch.schema.names:
             column = batch["trace_source_revision"]
             value_type = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+            revision = self.sources[source_id]["revision"]
             _require(
                 (pa.types.is_string(value_type) or pa.types.is_large_string(value_type))
-                and column.null_count == 0
-                and pc.all(pc.equal(column, self.sources[source_id]["revision"])).as_py(),
+                and (
+                    (revision is None and column.null_count == batch.num_rows)
+                    or (revision is not None and column.null_count == 0 and pc.all(pc.equal(column, revision)).as_py())
+                ),
                 "Document source revision differs from the declared source revision",
             )
         child = self._child(source_id)
@@ -289,8 +343,7 @@ def _sources(sources: tuple[dict[str, Any], ...]) -> dict[str, str]:
             isinstance(source, dict)
             and isinstance(source.get("source_id"), str)
             and bool(source["source_id"])
-            and isinstance(source.get("revision"), str)
-            and bool(source["revision"])
+            and (source.get("revision") is None or (isinstance(source["revision"], str) and bool(source["revision"])))
             for source in sources
         ),
         "Source partitions require nonempty source IDs and revisions",
@@ -305,35 +358,37 @@ def partition_sources(
     parent: ArtifactRef,
     sources: tuple[dict[str, Any], ...],
     *,
-    shard_rows: int = _SHARD_ROWS,
-    maximum_open_writers: int = _OPEN_WRITERS,
+    shard_rows: int | None = None,
+    maximum_open_writers: int | None = None,
 ) -> dict[str, Any]:
     """Decode the corpus once and atomically publish references to independent source artifacts."""
     _declared_inputs(snapshot, (parent,))
     _sources(sources)
+    settings = io_parameters(snapshot)
+    shard_rows = settings["partition_shard_rows"] if shard_rows is None else shard_rows
+    maximum_open_writers = settings["maximum_open_writers"] if maximum_open_writers is None else maximum_open_writers
     _require(
         type(shard_rows) is int and shard_rows > 0 and type(maximum_open_writers) is int and maximum_open_writers > 0,
         "Partition shard sizes and writer capacity must be positive integers",
     )
     manifest = snapshot.store.verify(parent)
-    evidence = manifest["metadata"]
+    evidence = require_corpus(snapshot.store, parent, minimum_level="L1")
     _require(
-        evidence.get("workflow_kind") == "documents"
-        and evidence.get("decontamination_status") == "completed"
-        and isinstance(evidence.get("eval_manifest_sha256"), str)
-        and bool(evidence["eval_manifest_sha256"]),
-        "Source partitioning requires completed document decontamination evidence",
+        evidence.get("representation", "text") == "text",
+        "Source partitioning requires a current untokenized corpus and preserves its level",
     )
     maximum = _record_bound(snapshot)
-    with _verified_parent(snapshot.store, parent, manifest) as scoped:
-        with (
-            RecordIdentityIndex(snapshot.work.parent, maximum) as identities,
-            _SourceWriters(snapshot, parent, sources, scoped, shard_rows, maximum_open_writers) as writers,
-        ):
+    with (
+        RecordIdentityIndex(
+            snapshot.work.parent, maximum, track_views=True, cache_kib=settings["sqlite_cache_kib"]
+        ) as identities,
+        _verified_parent(snapshot.store, parent, manifest, identities) as scoped,
+    ):
+        with _SourceWriters(snapshot, parent, sources, scoped, shard_rows, maximum_open_writers) as writers:
             for path, _ in _data_shards(snapshot.store, parent):
                 parquet = pq.ParquetFile(path)
                 _check_schema(parquet)
-                for batch in parquet.iter_batches(batch_size=_BATCH_SIZE):
+                for batch in parquet.iter_batches(batch_size=settings["parquet_batch_rows"]):
                     identities.add(batch)
                     _require(batch["text"].null_count == 0, "Document text must be non-null")
                     groups: dict[str, list[int]] = {}
@@ -349,6 +404,7 @@ def partition_sources(
         snapshot.store.verify(parent)
         for source_id, child in writers.children.items():
             metadata = {
+                **source_view_metadata(scoped, parent, source_id),
                 "workflow_kind": "documents",
                 "source_id": source_id,
                 "source_revision": writers.sources[source_id]["revision"],
@@ -356,11 +412,14 @@ def partition_sources(
                 "partition_artifact_id": snapshot.application.artifact_id,
                 "partition_application_id": snapshot.application.application_id,
                 "partition_attempt_id": snapshot.attempt_id,
-                "decontamination_status": "completed",
-                "eval_manifest_sha256": evidence["eval_manifest_sha256"],
                 "coordinator_record_limit": maximum,
                 "identity_index": "sqlite",
                 "eligible_for_training": False,
+                "artifact_io": {
+                    **settings,
+                    "partition_shard_rows": shard_rows,
+                    "maximum_open_writers": maximum_open_writers,
+                },
             }
             writers.sources[source_id]["artifact"] = child.commit(metadata).to_dict()
     snapshot.store.verify(parent)
@@ -373,8 +432,7 @@ def partition_sources(
         "identity_index": "sqlite",
         "eligible_for_training": False,
     }
-    _json_new(snapshot.work / "raw" / "source_partitions.json", result)
-    return result
+    return publish_control(snapshot, result)
 
 
 def verify_source_partitions(
@@ -386,8 +444,8 @@ def verify_source_partitions(
     """Validate the complete index and its child references on both cache hits and resume."""
     expected = _sources(sources)
     manifest = store.verify(ref)
-    metadata = {key: value for key, value in manifest["metadata"].items() if key != "execution_mode"}
-    index = json.loads((store.root / ref.relative_path / "raw" / "source_partitions.json").read_text())
+    metadata = read_control(store, ref)
+    index = metadata
     _require(
         metadata == index
         and metadata.get("workflow_kind") == "source_partitions"
@@ -399,14 +457,7 @@ def verify_source_partitions(
     entries = metadata.get("sources")
     _require(isinstance(entries, dict) and set(entries) == set(expected), "Source partition index is incomplete")
     parent_manifest = store.verify(parent)
-    evidence = parent_manifest["metadata"]
-    _require(
-        evidence.get("workflow_kind") == "documents"
-        and evidence.get("decontamination_status") == "completed"
-        and isinstance(evidence.get("eval_manifest_sha256"), str)
-        and bool(evidence["eval_manifest_sha256"]),
-        "Partition parent lacks decontamination evidence",
-    )
+    evidence = require_corpus(store, parent, minimum_level="L1")
     result: dict[str, ArtifactRef | None] = {}
     seen: set[ArtifactRef] = set()
     total = 0
@@ -437,8 +488,9 @@ def verify_source_partitions(
             "partition_artifact_id": ref.artifact_id,
             "partition_application_id": manifest["application_id"],
             "partition_attempt_id": manifest["attempt_id"],
-            "decontamination_status": "completed",
-            "eval_manifest_sha256": evidence.get("eval_manifest_sha256"),
+            "level": evidence["level"],
+            "processing_role": "corpus_view",
+            "view_parent_artifact_id": parent.artifact_id,
             "eligible_for_training": False,
         }
         _require(

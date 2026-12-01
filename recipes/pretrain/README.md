@@ -44,7 +44,7 @@
 
 **L0 保留上游原始格式和字节；L1 起统一使用 Parquet。** L0 可以是 JSONL、WARC、Parquet、压缩包或其他原始文件，逐文件保留名称、字节数、来源版本和 SHA-256，不要求转换或包装为 Parquet。L1–L4 的正文、质量分数、桶号、域分配、token 表、排除记录、错误记录、逐条决定和 lineage 等数据表，均以 `.parquet` 分片保存。配置、manifest、校验清单和提交标记属于运行控制元数据，保留各自格式。
 
-Megatron-LM 训练读取边界可能需要 `.bin/.idx`；正式数据版本仍保存为 Parquet。若训练器要求二进制索引，在该边界按需生成可重建缓存，并记录其 Parquet 输入版本。这一转换出口尚未接入。
+Megatron-LM 训练读取边界可能需要 `.bin/.idx`；正式数据版本仍保存为 Parquet。若训练器要求二进制索引，在该边界按需生成可重建缓存，并记录其 Parquet 输入版本。已接入 [CPU 索引和逐文档溯源校验接口](DOMAIN_INDEX_PROVENANCE.md)；自动 Qwen 分词、缓存生成及训练执行仍待接入。
 
 | 操作 | 当前入口与组件 | 实现及验证边界 |
 | --- | --- | --- |
@@ -240,7 +240,11 @@ python -m curator_pretrain plan-update --config /absolute/path/v2.json \
   --previous-plan /absolute/path/v1.plan.json > /absolute/path/v2.plan.json
 ```
 
-`plan-update` 重新计算当前文件的 SHA-256，报告 `new`、`unchanged`、`append`、`changed` 或 `removed`，并保持 `execution_status=not_started`。它不创建 artifact store，也不执行处理或批准产物复用。当前记录身份绑定整个来源快照，因此追加分片仍需要重新归一化该来源；`unchanged` 只表示可继续检查已有产物，`removed` 不删除历史文件或产物。两次计划应保存到不同文件。
+`plan-update` 重新计算当前文件的 SHA-256，报告 `new`、`unchanged`、`append`、`changed` 或 `removed`，并保持 `execution_status=not_started`。它不创建 artifact store，也不执行处理或批准产物复用。当前记录身份绑定整个来源快照，因此追加分片仍需要重新归一化该来源；`unchanged` 只表示可继续检查已有产物，`removed` 不删除历史文件或产物。两次计划应保存到不同文件。计划 schema 为 **2.0**，同时冻结 Reader、完整来源配方及有效 profile；这些政策改变也会报告 `changed`。旧版 1.0 计划缺少政策信息，需重新生成基线，不自动迁移为“未变更”。
+
+来源级合流与拆分可复用 `workflow_artifacts.merge_documents` 和 `workflow_partition.partition_sources`。前者合流当前 L1，仍需重新执行跨源去重去污；后者将当前未分词语料按 `trace_source_id` 分片，逐列、逐条保留父记录及原层级，不授予新验收。它们复用既有 Parquet 产物提交器，使用磁盘 ID 索引和有界 writer；工程参数见[阶段②文件](configs/stages/02-clean-dedup-decontam.json)及[定义](parameters/02-clean-dedup-decontam.md)。它们不替代主线总量上限或分布式发布验收。
+
+`import-pool` 用于封存外部交接证据。新文件始终封存为 L0，返回 `l0_imported_processing_required`，然后走本项目完整处理链；只有已经通过当前真实 L2 及以上边界的正文引用，才可组成附报告的 **curation Pool 引用**。这种引用不授予正式训练资格。交接和分片清单使用无 `level` 的 `artifact_kind=handoff`，报告及映射表用 Parquet，不在 L1 以上写 `raw/*.json`。详见[交接指南](../../fern/versions/main/pages/curate-text/tutorials/pretrain-pool-import.mdx)。
 
 #### A4. 清洗 → 固定参考 Pool 去重 → 等待完整 eval 去污
 

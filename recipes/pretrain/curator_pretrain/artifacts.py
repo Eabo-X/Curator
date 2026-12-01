@@ -310,6 +310,11 @@ class Snapshot:
     def _validate_levels(self, metadata: dict[str, Any]) -> None:
         self._validate_storage(metadata)
         kind = metadata.get("artifact_kind", "corpus")
+        if kind == "handoff":
+            from .handoffs import validate_handoff
+
+            validate_handoff(self, metadata)
+            return
         if kind == "report":
             from .reports import validate_report
 
@@ -319,7 +324,7 @@ class Snapshot:
             self._validate_attribute_artifact(metadata)
             return
         if kind != "corpus":
-            msg = "An artifact must declare corpus, attributes or report kind"
+            msg = "An artifact must declare corpus, attributes, report or handoff kind"
             raise ContractError(msg)
         validate_level_metadata(metadata)
         if metadata["level"] == "L0":
@@ -595,9 +600,11 @@ class Snapshot:
                 stream.write(canonical_json(item) + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
-        primary_prefixes = {"attributes": ("attributes/",), "report": ("reports/",)}.get(
-            metadata.get("artifact_kind"), ("data/", "raw/")
-        )
+        primary_prefixes = {
+            "attributes": ("attributes/",),
+            "report": ("reports/",),
+            "handoff": ("reports/", "attributes/"),
+        }.get(metadata.get("artifact_kind"), ("data/", "raw/"))
         logical_files = [item for item in inventory if item["path"].startswith(primary_prefixes)]
         manifest = {
             "schema_version": "1.0",

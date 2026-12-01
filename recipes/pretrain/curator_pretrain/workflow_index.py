@@ -63,19 +63,25 @@ def _layout(index_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.dt
     return lengths, pointers, documents, _TOKEN_DTYPES[code]
 
 
-def _check_boundaries(documents: np.ndarray, sequences: int, prefix: Path) -> None:
+def _check_boundaries(documents: np.ndarray, sequences: int, prefix: Path, chunk_sequences: int) -> None:
     if documents[0] != 0 or documents[-1] != sequences:
         msg = f"Document boundaries must start at zero and end at sequence count in {prefix}.idx"
         raise ContractError(msg)
-    for start in range(1, len(documents), _CHUNK_SIZE):
-        end = min(start + _CHUNK_SIZE, len(documents))
+    for start in range(1, len(documents), chunk_sequences):
+        end = min(start + chunk_sequences, len(documents))
         if np.any(documents[start:end] < documents[start - 1 : end - 1]):
             msg = f"Document boundaries must be nondecreasing in {prefix}.idx"
             raise ContractError(msg)
 
 
-def read_domain_index(prefix: Path, expected_tokens: int | None = None) -> DomainIndex:
+def read_domain_index(
+    prefix: Path, expected_tokens: int | None = None, *, chunk_sequences: int | None = None
+) -> DomainIndex:
     """Check a domain's token inventory and offsets without reading the token payload into memory."""
+    chunk_sequences = _CHUNK_SIZE if chunk_sequences is None else chunk_sequences
+    if type(chunk_sequences) is not int or chunk_sequences < 1:
+        msg = "Index chunk_sequences must be a positive number of sequences"
+        raise ContractError(msg)
     if expected_tokens is not None and (type(expected_tokens) is not int or expected_tokens <= 0):
         msg = f"Expected a positive integer token count for {prefix}"
         raise ContractError(msg)
@@ -85,13 +91,13 @@ def read_domain_index(prefix: Path, expected_tokens: int | None = None) -> Domai
     except OSError as exc:
         msg = f"Cannot read Megatron index pair {prefix}: {exc}"
         raise ContractError(msg) from exc
-    _check_boundaries(documents, len(lengths), prefix)
+    _check_boundaries(documents, len(lengths), prefix, chunk_sequences)
     if not binary_size or (expected_tokens is not None and binary_size != expected_tokens * dtype.itemsize):
         msg = f"Declared token count and dtype disagree with {prefix}.bin byte size"
         raise ContractError(msg)
     byte_offset = 0
-    for start in range(0, len(lengths), _CHUNK_SIZE):
-        block = lengths[start : start + _CHUNK_SIZE]
+    for start in range(0, len(lengths), chunk_sequences):
+        block = lengths[start : start + chunk_sequences]
         if np.any(block < 0):
             msg = f"Negative sequence length in {prefix}.idx"
             raise ContractError(msg)

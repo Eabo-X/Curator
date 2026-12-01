@@ -13,15 +13,15 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from .artifacts import _json_new, validate_tracing_columns
+from .artifact_io import io_parameters
+from .artifacts import validate_tracing_columns
 from .contracts import PROTECTED_COLUMNS, ArtifactRef, ContractError, file_sha256
+from .handoffs import publish_control, read_control, require_corpus, source_view_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from .artifacts import ArtifactStore, Snapshot
-
-_BATCH_SIZE = 1024
 
 
 def _require(condition: bool, message: str) -> None:
@@ -48,9 +48,12 @@ def _record_bound(snapshot: Snapshot) -> int | None:
 
 
 def _inventory(store: ArtifactStore, ref: ArtifactRef) -> dict[str, dict[str, Any]]:
-    items = [json.loads(line) for line in (store.root / ref.relative_path / "files.jsonl").read_text().splitlines()]
-    result = {item["path"]: item for item in items}
-    _require(len(result) == len(items), "Artifact inventory contains duplicate paths")
+    result = {}
+    with (store.root / ref.relative_path / "files.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            item = json.loads(line)
+            _require(item["path"] not in result, "Artifact inventory contains duplicate paths")
+            result[item["path"]] = item
     return result
 
 
@@ -82,7 +85,7 @@ def _check_schema(parquet: pq.ParquetFile) -> None:
     validate_tracing_columns(pa.Table.from_batches([], schema=schema).select(sorted(PROTECTED_COLUMNS)))
 
 
-def _check_text_nulls(parquet: pq.ParquetFile) -> None:
+def _check_text_nulls(parquet: pq.ParquetFile, *, batch_rows: int | None = None) -> None:
     # Footer statistics avoid decoding unchanged document bodies when they prove non-nullness.
     text_index = next(index for index in range(len(parquet.schema)) if parquet.schema.column(index).path == "text")
     for group in range(parquet.num_row_groups):
@@ -90,7 +93,9 @@ def _check_text_nulls(parquet: pq.ParquetFile) -> None:
         if statistics is not None and statistics.has_null_count:
             _require(statistics.null_count == 0, "Document text must be non-null")
         else:
-            for batch in parquet.iter_batches(columns=["text"], row_groups=[group], batch_size=_BATCH_SIZE):
+            for batch in parquet.iter_batches(
+                columns=["text"], row_groups=[group], batch_size=batch_rows or io_parameters()["parquet_batch_rows"]
+            ):
                 _require(batch["text"].null_count == 0, "Document text must be non-null")
 
 
@@ -101,6 +106,10 @@ def merge_documents(snapshot: Snapshot, refs: tuple[ArtifactRef, ...]) -> dict[s
     _declared_inputs(snapshot, refs)
     _require(len({ref.artifact_id for ref in refs}) == len(refs), "Merge inputs must be distinct artifacts")
     manifests = [snapshot.store.verify(ref) for ref in refs]
+    _require(
+        bool(refs) and all(require_corpus(snapshot.store, ref, minimum_level="L1")["level"] == "L1" for ref in refs),
+        "This corpus merge consumes L1; merging L2 requires a fresh global dedup/decontam run",
+    )
     maximum = _record_bound(snapshot)
     expected = sum(manifest["counts"].get("data", 0) for manifest in manifests)
     _require(
@@ -112,9 +121,11 @@ def merge_documents(snapshot: Snapshot, refs: tuple[ArtifactRef, ...]) -> dict[s
                 for path, item in _data_shards(snapshot.store, ref):
                     parquet = pq.ParquetFile(path)
                     _check_schema(parquet)
-                    _check_text_nulls(parquet)
+                    _check_text_nulls(parquet, batch_rows=io_parameters(snapshot)["parquet_batch_rows"])
                     snapshot.import_parquet("data", path, item["sha256"])
-                    for batch in parquet.iter_batches(columns=sorted(PROTECTED_COLUMNS), batch_size=_BATCH_SIZE):
+                    for batch in parquet.iter_batches(
+                        columns=sorted(PROTECTED_COLUMNS), batch_size=io_parameters(snapshot)["parquet_batch_rows"]
+                    ):
                         lineage.write(identities.add(batch))
         count = identities.count
     if not refs:
@@ -123,7 +134,21 @@ def merge_documents(snapshot: Snapshot, refs: tuple[ArtifactRef, ...]) -> dict[s
     for ref in refs:
         snapshot.store.verify(ref)
     return {
+        "level": "L1",
+        "normalization_status": "completed",
+        "normalization_order_status": "composed_views",
+        "source_local_exact_status": "per_source",
+        "source_parent_artifact_ids": [ref.artifact_id for ref in refs],
+        "data_types": sorted({kind for manifest in manifests for kind in manifest["metadata"].get("data_types", [])}),
+        "language": manifests[0]["metadata"].get("language")
+        if all(
+            manifest["metadata"].get("language") == manifests[0]["metadata"].get("language") for manifest in manifests
+        )
+        else None,
         "workflow_kind": "documents",
+        "processing_role": "corpus_merge",
+        "source_id": None,
+        "source_revision": None,
         "records": count,
         "eligible_for_training": False,
         "coordinator_record_limit": maximum,
@@ -151,7 +176,7 @@ def split_source(snapshot: Snapshot, parent: ArtifactRef, source_id: str) -> dic
             with tempfile.TemporaryDirectory(prefix="source-split-", dir=snapshot.work.parent) as temporary:
                 payload = Path(temporary) / "data.parquet"
                 with pq.ParquetWriter(payload, parquet.schema_arrow, compression="zstd") as writer:
-                    for batch in parquet.iter_batches(batch_size=_BATCH_SIZE):
+                    for batch in parquet.iter_batches(batch_size=io_parameters(snapshot)["parquet_batch_rows"]):
                         identities.add(batch)
                         _require(batch["text"].null_count == 0, "Document text must be non-null")
                         selected = batch.filter(pc.equal(batch["trace_source_id"], source_id))
@@ -165,6 +190,7 @@ def split_source(snapshot: Snapshot, parent: ArtifactRef, source_id: str) -> dic
         )
     snapshot.store.verify(parent)
     return {
+        **source_view_metadata(snapshot.store, parent, source_id),
         "workflow_kind": "documents",
         "source_id": source_id,
         "records": output_records,
@@ -201,7 +227,7 @@ def _verify_admission_report(
     _require(len(reports) == 1, "Admission decision must identify exactly one declared evaluation report")
     report = verify(reports[0])
     metadata = report["metadata"]
-    eval_sha = document_manifest["metadata"].get("eval_manifest_sha256")
+    eval_sha = document_manifest["metadata"].get("evaluation_manifest_sha256")
     _require(
         metadata.get("workflow_kind") == "evaluation"
         and metadata.get("candidate_artifact_id") == document.artifact_id
@@ -240,6 +266,7 @@ def _approved_documents(
     verify = verify or store.verify
     for document, decision in zip(documents, decisions, strict=True):
         document_manifest = verify(document)
+        require_corpus(store, document)
         decision_manifest = verify(decision)
         metadata = decision_manifest["metadata"]
         _require(
@@ -273,10 +300,10 @@ def verify_pool(store: ArtifactStore, ref: ArtifactRef) -> dict[str, Any]:
             return verified[current]
         active.add(current.artifact_id)
         manifest = observe(current)
-        metadata = manifest["metadata"]
+        metadata = read_control(store, current)
         _require(
-            metadata.get("workflow_kind") == "pool" and metadata.get("eligible_for_training") is True,
-            "Expected an admitted pool artifact",
+            metadata.get("workflow_kind") == "pool" and metadata.get("eligible_for_training") is False,
+            "Expected a curation reference Pool; formal training admission remains separate",
         )
         documents, decisions = _references(metadata.get("documents")), _references(metadata.get("decisions"))
         _require(
@@ -302,15 +329,6 @@ def verify_pool(store: ArtifactStore, ref: ArtifactRef) -> dict[str, Any]:
                 or inherited.get(document.artifact_id) == (document, decision),
                 "Pool document and admission decision must be declared inputs or inherited from its previous pool",
             )
-        payload = store.root / current.relative_path / "raw" / "pool.json"
-        _require(payload.is_file(), "Pool requires a materialized pool.json reference list")
-        contents = json.loads(payload.read_text())
-        _require(
-            isinstance(contents, dict)
-            and {key: value for key, value in contents.items() if key != "execution_mode"}
-            == {key: value for key, value in metadata.items() if key != "execution_mode"},
-            "Pool reference list differs from its sealed metadata",
-        )
         active.remove(current.artifact_id)
         verified[current] = metadata
         return metadata
@@ -322,8 +340,7 @@ def verify_pool(store: ArtifactStore, ref: ArtifactRef) -> dict[str, Any]:
     return result
 
 
-def publish_pool_identity_validation(snapshot: Snapshot, documents: tuple[ArtifactRef, ...]) -> dict[str, Any]:
-    """Seal a bounded-memory identity check for exact immutable document references."""
+def _identity_summary(snapshot: Snapshot, documents: tuple[ArtifactRef, ...]) -> dict[str, Any]:
     from .workflow_partition import RecordIdentityIndex
 
     unique = tuple(dict.fromkeys(documents))
@@ -337,7 +354,7 @@ def publish_pool_identity_validation(snapshot: Snapshot, documents: tuple[Artifa
         for document in unique:
             for path, _ in _data_shards(snapshot.store, document):
                 for batch in pq.ParquetFile(path).iter_batches(
-                    batch_size=_BATCH_SIZE, columns=sorted(PROTECTED_COLUMNS)
+                    batch_size=io_parameters(snapshot)["parquet_batch_rows"], columns=sorted(PROTECTED_COLUMNS)
                 ):
                     registry.add(batch)
         result = {
@@ -350,8 +367,13 @@ def publish_pool_identity_validation(snapshot: Snapshot, documents: tuple[Artifa
         }
     for document in unique:
         snapshot.store.verify(document)
-    _json_new(snapshot.work / "raw" / "record_identity_validation.json", result)
     return result
+
+
+def publish_pool_identity_validation(snapshot: Snapshot, documents: tuple[ArtifactRef, ...]) -> dict[str, Any]:
+    """Seal a bounded-memory identity check for exact immutable document references."""
+    _declared_inputs(snapshot, tuple(dict.fromkeys(documents)))
+    return publish_control(snapshot, _identity_summary(snapshot, documents))
 
 
 def _reuse_pool_identity_validation(
@@ -359,7 +381,7 @@ def _reuse_pool_identity_validation(
 ) -> None:
     _declared_inputs(snapshot, (proof,))
     manifest = snapshot.store.verify(proof)
-    metadata = {key: value for key, value in manifest["metadata"].items() if key != "execution_mode"}
+    metadata = read_control(snapshot.store, proof)
     expected = {
         "workflow_kind": "pool_identity_validation",
         "status": "completed",
@@ -367,17 +389,12 @@ def _reuse_pool_identity_validation(
         "documents": [ref.to_dict() for ref in documents],
         "records": sum(item["rows"] for ref in documents for _, item in _data_shards(snapshot.store, ref)),
         "identity_index": "sqlite",
+        "eligible_for_training": False,
     }
     _require(
         _references(manifest["inputs"]) == documents and metadata == expected,
         "Pool identity validation must bind the exact final document references and record count",
     )
-    payload = snapshot.store.root / proof.relative_path / "raw" / "record_identity_validation.json"
-    _require(
-        payload.is_file() and json.loads(payload.read_text()) == expected,
-        "Pool identity validation evidence differs from its sealed metadata",
-    )
-    snapshot.copy_raw(payload, "record_identity_validation.json", file_sha256(payload))
     snapshot.store.verify(proof)
 
 
@@ -413,16 +430,18 @@ def publish_pool(
     if previous_pool:
         verify_pool(snapshot.store, previous_pool)
     all_documents = tuple(document for document, _ in pairs.values())
+    identity = {}
     if identity_validation is None:
-        publish_pool_identity_validation(snapshot, all_documents)
+        identity["identity_validation"] = _identity_summary(snapshot, all_documents)
     else:
         _reuse_pool_identity_validation(snapshot, all_documents, identity_validation)
+        identity["identity_validation_artifact_id"] = identity_validation.artifact_id
     result = {
+        **identity,
         "workflow_kind": "pool",
         "documents": [document.to_dict() for document, _ in pairs.values()],
         "decisions": [decision.to_dict() for _, decision in pairs.values()],
         "previous_pool": previous_pool.to_dict() if previous_pool else None,
-        "eligible_for_training": True,
+        "eligible_for_training": False,
     }
-    _json_new(snapshot.work / "raw" / "pool.json", result)
-    return result
+    return publish_control(snapshot, result)

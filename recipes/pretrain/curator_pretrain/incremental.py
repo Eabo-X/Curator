@@ -10,7 +10,7 @@ from typing import Any
 from .contracts import ContractError, assert_level, digest
 from .source_adapter import source_inventory
 
-_VERSION = "1.0"
+_VERSION = "2.0"
 _NORMALIZATION_DEFAULTS = {
     "text_field": "text",
     "id_field": "id",
@@ -42,7 +42,15 @@ def _normalization(source: dict[str, Any]) -> dict[str, Any]:
     types = fields["data_types"]
     _require(isinstance(types, list) and all(isinstance(item, str) for item in types), "Invalid source data_types")
     assert_level("L1", types)
-    return {**fields, "data_types": list(types)}
+    return {
+        **fields,
+        "data_types": list(types),
+        "reader": source.get("reader"),
+        "source_recipe": source.get("resolved_source_recipe"),
+        "processing_profile": source.get("effective_processing_profile"),
+        "role": source.get("role", "training"),
+        "input_root": source.get("input_root"),
+    }
 
 
 def _validate_sources(sources: object) -> None:
@@ -59,10 +67,18 @@ def _validate_sources(sources: object) -> None:
         _require(_optional_text(source["revision"]), "Invalid snapshot revision")
         normalization = source["normalization"]
         _require(
-            isinstance(normalization, dict) and set(normalization) == set(_NORMALIZATION_DEFAULTS),
+            isinstance(normalization, dict)
+            and set(normalization)
+            == set(_NORMALIZATION_DEFAULTS) | {"reader", "source_recipe", "processing_profile", "role", "input_root"},
             "Invalid snapshot normalization fields",
         )
-        _normalization(normalization)
+        _normalization(
+            {
+                **normalization,
+                "resolved_source_recipe": normalization["source_recipe"],
+                "effective_processing_profile": normalization["processing_profile"],
+            }
+        )
         files = source["files"]
         _require(isinstance(files, list) and bool(files), "Snapshot sources need nonempty file lists")
         source_paths = []
@@ -136,12 +152,19 @@ def _current_snapshot(config: dict[str, Any]) -> dict[str, Any]:
             path = Path(filename).expanduser().resolve(strict=True)
             _require(path.is_file(), "Source input must be a regular file")
             paths.append(str(path))
+        from .profiles import source_profile
+
+        _require(
+            "resolved_processing_profiles" in config and "resolved_source_recipe" in source,
+            "Source planning requires load_config so current source and stage policies are resolved",
+        )
+        effective_source = {**source, "effective_processing_profile": source_profile(config, source["source_id"])}
         inventory = source_inventory({"files": paths})
         sources.append(
             {
                 "source_id": source.get("source_id"),
                 "revision": source.get("revision"),
-                "normalization": _normalization(source),
+                "normalization": _normalization(effective_source),
                 "files": [{"path": filename, **item} for filename, item in zip(sorted(paths), inventory, strict=True)],
             }
         )

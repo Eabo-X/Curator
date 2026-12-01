@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ._vendor.marin_cluster import ClusterDedupParams
+from .artifact_io import KEYS as ARTIFACT_IO_KEYS
+from .artifact_io import validate_io
 from .contracts import MARIN_COMMIT, ContractError, assert_level, file_sha256
 from .dedup import MinHashParams
 from .eval_catalog import DEFAULT_CATALOG, load_catalog
@@ -25,6 +27,7 @@ RECIPE_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY = RECIPE_DIR.parents[1]
 MAX_BOUNDED_RECORDS = 100_000
 SECTION_KEYS = {
+    "artifact_io": ARTIFACT_IO_KEYS,
     "execution": {"backend", "executor_config", "parquet_batch_rows", "arrow_use_threads"},
     "limits": {"max_records", "max_input_bytes"},
     "dedup": {"reference_commit", "max_whitespace_run_chars", "minhash", "verification", "reference_pool_artifact_id"},
@@ -170,12 +173,13 @@ def _freeze_dependencies(config: dict[str, Any], folder: Path) -> None:
     config["resolved_stage_parameters"] = stages
     config["stage_parameters"] = {key: entry["path"] for key, entry in stages["files"].items()}
     defaults = stages["parameters"]
-    for key in ("execution", "limits", "quality", "domains", "mix", "tokenization", "scheduling"):
+    for key in ("execution", "limits", "quality", "domains", "mix", "tokenization", "scheduling", "artifact_io"):
         if not isinstance(defaults[key], dict) or not isinstance(config.get(key, {}), dict):
             msg = f"Stage parameter section {key} must be an object"
             raise ContractError(msg)
         config[key] = {**defaults[key], **config.get(key, {})}
     validate_scheduling(config["scheduling"])
+    validate_io(config["artifact_io"])
     eval_reference = defaults["eval_reference"]
     if (
         not isinstance(eval_reference, dict)
@@ -306,6 +310,7 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
         "tokenization",
         "stage_parameters",
         "scheduling",
+        "artifact_io",
         "source_recipes",
     }
     if not isinstance(config, dict) or set(config) - allowed or config.get("schema_version") != "1.0":
