@@ -20,8 +20,9 @@ from nemo_curator.tasks import DocumentBatch, FileGroupTask
 from .artifacts import RECORD_COLUMN_TYPES, table_from_rows, validate_tracing_columns
 from .contracts import PROTECTED_COLUMNS, ContractError
 from .fragments import FragmentContext, new_fragment_folder, seal_fragment
-from .raw_formats import require_normalization_reader
+from .raw_formats import raw_layout
 from .source_adapter import limit_whitespace, normalize_records, read_raw_records
+from .source_readers import ReaderOptions, reject_eval_reference
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -180,15 +181,19 @@ class SourceNormalizationReader(BaseFileReader):
     profile: dict[str, Any]
     batch_rows: int = 1024
     arrow_use_threads: bool = False
+    defer_preparation: bool = False
     allow_empty: bool = True
     name: str = "project_source_normalization_reader"
 
     def outputs(self) -> tuple[list[str], list[str]]:
+        if self.defer_preparation:
+            return ["data"], ["trace_raw_payload", "trace_raw_issue", "trace_raw_locator"]
         return ["data"], sorted(RECORD_COLUMN_TYPES)
 
     def _parquet_records(self, path: Path, item: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any, None]]:
         """Keep Marin's physical-column view, including stored index fields."""
         with pq.ParquetFile(path) as parquet:
+            reject_eval_reference(parquet)
             if parquet.metadata.num_rows > self.maximum_records:
                 msg = "Source partition exceeds the configured record limit; repartition the source first"
                 raise ContractError(msg)
@@ -214,19 +219,54 @@ class SourceNormalizationReader(BaseFileReader):
             msg = "The provenance adapter reads one complete raw file without column projection"
             raise ContractError(msg)
         path = Path(task.data[0]).resolve(strict=True)
-        inventory = {
-            (Path(self.raw_root) / "raw" / f"{item['file_order']:06d}-{item['name']}").resolve(): item
-            for item in self.provenance["files"]
-        }
+        if not hasattr(self, "_source_file_index"):
+            root = Path(self.raw_root).resolve(strict=True) / "raw"
+            self._source_file_index = {
+                root / f"{item['file_order']:06d}-{item['name']}": item for item in self.provenance["files"]
+            }
+        inventory = self._source_file_index
         if path not in inventory:
             msg = "Reader task is outside the sealed raw source inventory"
             raise ContractError(msg)
         item = inventory[path]
         records = (
             self._parquet_records(path, item)
-            if require_normalization_reader(path) == "parquet"
-            else read_raw_records(Path(self.raw_root), [item])
+            if raw_layout(path) == ("parquet", None)
+            else read_raw_records(
+                Path(self.raw_root),
+                [item],
+                source=self.source,
+                options=ReaderOptions(
+                    self.context.attempt_root / "reader-cache", self.batch_rows, self.arrow_use_threads
+                ),
+            )
         )
+        if self.defer_preparation:
+            import pandas as pd
+
+            from .source_preparation import source_cohort
+
+            envelopes = []
+            for locator, payload, issue in records:
+                if len(envelopes) >= self.maximum_records:
+                    msg = "Raw source partition exceeds the declared record bound"
+                    raise ContractError(msg)
+                envelopes.append(
+                    {"trace_raw_payload": payload, "trace_raw_issue": issue, "trace_raw_locator": locator}
+                )
+            return ReaderOutput(
+                pd.DataFrame(envelopes, columns=["trace_raw_payload", "trace_raw_issue", "trace_raw_locator"]),
+                {
+                    **task._metadata,
+                    "project_raw_cohort": source_cohort(
+                        (value["trace_raw_locator"], value["trace_raw_payload"], value["trace_raw_issue"])
+                        for value in envelopes
+                    ),
+                },
+            )
+        return self.finish_records(records, task.dataset_name, task.task_id, dict(task._metadata))
+
+    def finish_records(self, records: Iterator, dataset_name: str, task_id: str, metadata: dict) -> ReaderOutput:
         rows, excluded = normalize_records(
             records,
             self.source,
@@ -238,7 +278,6 @@ class SourceNormalizationReader(BaseFileReader):
         )
         errors = [row for row in excluded if row["normalization_outcome"] == "error"]
         rejected = [row for row in excluded if row["normalization_outcome"] == "reject"]
-        metadata = dict(task._metadata)
         for channel, values in (
             ("errors", errors),
             ("rejected", rejected),
@@ -254,11 +293,48 @@ class SourceNormalizationReader(BaseFileReader):
             receipt = write_native_fragment(
                 context,
                 metadata["project_partition_id"],
-                DocumentBatch(dataset_name=task.dataset_name, data=table_from_rows(values)),
-                framework_task_id=task.task_id,
+                DocumentBatch(dataset_name=dataset_name, data=table_from_rows(values)),
+                framework_task_id=task_id,
             )
             metadata[f"project_{channel}_receipt"] = str(receipt)
         return ReaderOutput(table_from_rows(rows), metadata)
+
+
+@dataclass
+class FinalizeSourceNormalization(ProcessingStage[DocumentBatch, DocumentBatch]):
+    adapter: SourceNormalizationReader
+    name: str = "finalize_prepared_source_normalization"
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], ["trace_raw_locator", "trace_raw_issue", "trace_source_prepared"]
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], sorted(RECORD_COLUMN_TYPES)
+
+    def process(self, batch: DocumentBatch) -> DocumentBatch:
+        from .source_preparation import PreparedSourceRecord, source_cohort
+
+        records = batch.to_pandas()
+        if any(not isinstance(value, PreparedSourceRecord) for value in records["trace_source_prepared"]):
+            msg = "A source preparation component must return PreparedSourceRecord without dropping input records"
+            raise ContractError(msg)
+        actual = source_cohort(
+            (row.trace_raw_locator, row.trace_source_prepared.original, row.trace_raw_issue)
+            for row in records.itertuples(index=False)
+        )
+        if actual != batch._metadata.get("project_raw_cohort") or any(
+            row.trace_raw_issue and row.trace_source_prepared.issue != row.trace_raw_issue
+            for row in records.itertuples(index=False)
+        ):
+            msg = "Source preparation must preserve the complete raw cohort, order, locators and original payload"
+            raise ContractError(msg)
+        prepared = (
+            (row.trace_raw_locator, row.trace_source_prepared, None) for row in records.itertuples(index=False)
+        )
+        result = self.adapter.finish_records(prepared, batch.dataset_name, batch.task_id, dict(batch._metadata))
+        return DocumentBatch(
+            dataset_name=batch.dataset_name, data=result.data, _metadata=result.metadata, _stage_perf=batch._stage_perf
+        )
 
 
 @dataclass

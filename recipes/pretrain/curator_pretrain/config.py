@@ -16,6 +16,10 @@ from .eval_catalog import DEFAULT_CATALOG, load_catalog
 from .extensions import SLOTS
 from .mix import DOMAIN_COUNT
 from .profiles import DEFAULT_PROFILES, common_policy, load_profiles, source_profile
+from .proxy_dispatch import validate_scheduling
+from .source_readers import reader_policy
+from .source_recipes import DEFAULT_SOURCE_RECIPES, bind_source_recipe, load_source_recipes
+from .stage_parameters import load_stage_parameters, marin_defaults
 
 RECIPE_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY = RECIPE_DIR.parents[1]
@@ -111,6 +115,9 @@ def _validate_extensions(settings: object) -> None:
         raise ContractError(msg)
     for slot in SLOTS:
         value = settings.get(slot, [] if slot == "after_clean" else None)
+        if slot == "source_prepare" and value is not None:
+            msg = "Select source_prepare through sources[].source_recipe; global replacement would erase per-source policies"
+            raise ContractError(msg)
         selections = value if slot == "after_clean" else ([value] if value is not None else [])
         if not isinstance(selections, list):
             msg = "after_clean must be an ordered list of component selections"
@@ -147,7 +154,7 @@ def _source_paths(source: dict[str, Any], folder: Path, physical_files: set[Path
 
 
 def _source_metadata(source: dict[str, Any]) -> None:
-    for name in ("revision", "language", "id_field", "upstream_level", "processing_profile"):
+    for name in ("revision", "language", "id_field", "upstream_level", "processing_profile", "source_recipe"):
         value = source.get(name)
         if value is not None and (not isinstance(value, str) or not value):
             msg = f"Source {name!r} must be a nonempty string or null"
@@ -159,13 +166,41 @@ def _source_metadata(source: dict[str, Any]) -> None:
 
 
 def _freeze_dependencies(config: dict[str, Any], folder: Path) -> None:
+    stages = load_stage_parameters(config.get("stage_parameters"), folder=folder)
+    config["resolved_stage_parameters"] = stages
+    config["stage_parameters"] = {key: entry["path"] for key, entry in stages["files"].items()}
+    defaults = stages["parameters"]
+    for key in ("execution", "limits", "quality", "domains", "mix", "tokenization", "scheduling"):
+        if not isinstance(defaults[key], dict) or not isinstance(config.get(key, {}), dict):
+            msg = f"Stage parameter section {key} must be an object"
+            raise ContractError(msg)
+        config[key] = {**defaults[key], **config.get(key, {})}
+    validate_scheduling(config["scheduling"])
+    eval_reference = defaults["eval_reference"]
+    if (
+        not isinstance(eval_reference, dict)
+        or set(eval_reference) != {"batch_rows"}
+        or type(eval_reference["batch_rows"]) is not int
+        or eval_reference["batch_rows"] < 1
+    ):
+        msg = "Stage-2 eval_reference.batch_rows must be a positive integer"
+        raise ContractError(msg)
+    config.setdefault("extensions", {}).setdefault("rules", defaults["rules"])
+    _validate_sections(config)
     profiles_path = (
         Path(_config_path(config["processing_profiles"], folder))
         if config.get("processing_profiles")
         else DEFAULT_PROFILES
     )
     config["processing_profiles"] = str(profiles_path.resolve(strict=True))
-    config["resolved_processing_profiles"] = load_profiles(profiles_path)
+    config["resolved_processing_profiles"] = load_profiles(profiles_path, defaults=marin_defaults(stages))
+    recipes_path = (
+        Path(_config_path(config["source_recipes"], folder))
+        if config.get("source_recipes")
+        else DEFAULT_SOURCE_RECIPES
+    )
+    config["source_recipes"] = str(recipes_path.resolve(strict=True))
+    config["resolved_source_recipes"] = load_source_recipes(recipes_path)
     catalog_path = (
         Path(_config_path(config["eval_catalog"], folder)) if config.get("eval_catalog") else DEFAULT_CATALOG
     )
@@ -175,6 +210,11 @@ def _freeze_dependencies(config: dict[str, Any], folder: Path) -> None:
         "processing_profiles": _frozen_json(profiles_path, config["resolved_processing_profiles"]["file_sha256"]),
         "eval_catalog": _frozen_json(catalog_path, config["eval_catalog_sha256"]),
     }
+    for stage, entry in stages["files"].items():
+        config["frozen_policy_files"]["stage_" + stage] = _frozen_json(Path(entry["path"]), entry["sha256"])
+    config["frozen_policy_files"]["source_recipes"] = _frozen_json(
+        recipes_path, config["resolved_source_recipes"]["file_sha256"]
+    )
     config["tracking_root"] = _config_path(config["tracking_root"], folder)
     if config.get("eval_manifest") is not None:
         config["eval_manifest"] = _config_path(config["eval_manifest"], folder)
@@ -264,6 +304,9 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
         "processing_profiles",
         "eval_catalog",
         "tokenization",
+        "stage_parameters",
+        "scheduling",
+        "source_recipes",
     }
     if not isinstance(config, dict) or set(config) - allowed or config.get("schema_version") != "1.0":
         msg = "Unknown configuration keys or schema_version"
@@ -289,6 +332,10 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
             "data_types",
             "upstream_level",
             "processing_profile",
+            "reader",
+            "role",
+            "source_recipe",
+            "input_root",
         }
         if (
             not isinstance(source, dict)
@@ -304,6 +351,19 @@ def load_config(path: Path, *, check_files: bool = True, require_sources: bool =
             msg = "Duplicate source_id"
             raise ContractError(msg)
         names.add(source["source_id"])
+        if source.get("input_root") is not None:
+            if not isinstance(source["input_root"], str) or not source["input_root"]:
+                msg = "input_root must be an upstream root path"
+                raise ContractError(msg)
+            source["input_root"] = str((path.parent / Path(source["input_root"]).expanduser()).resolve())
+        bind_source_recipe(source, config["resolved_source_recipes"])
+        source["reader"] = reader_policy(
+            source.get("reader"), defaults=config["resolved_stage_parameters"]["parameters"]["reader"]
+        )
+        source.setdefault("role", "training")
+        if source["role"] not in {"training", "evaluation_reference"}:
+            msg = "Source role must be training or evaluation_reference"
+            raise ContractError(msg)
         _source_metadata(source)
         source_profile(config, source["source_id"])
         _source_paths(source, path.parent, physical_files, check_files=check_files)

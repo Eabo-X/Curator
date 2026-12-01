@@ -1,62 +1,7 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "reference_commit": "e19b29901a8da95c5898d38973448ecf61509fa2",
   "default_profile": "marin_default",
-  "defaults": {
-    "normalize": {
-      "text_conversion": "utf8_replace_else_str",
-      "max_whitespace_run_chars": 128,
-      "bare": false,
-      "drop_fields": [],
-      "dedup_mode": "exact",
-      "target_partition_bytes": 268435456
-    },
-    "dedup": {
-      "minhash": {
-        "ngram_size": 5,
-        "num_perms": 286,
-        "num_bands": 26,
-        "seed": 42,
-        "text_cap_chars": 500000
-      },
-      "verification": {
-        "rule_version": "containment_ngram3_v2",
-        "ngram_size": 3,
-        "minimum_containment": 0.75,
-        "exact_scan_maximum": 256,
-        "probe_ngrams": 32,
-        "maximum_posting_length": 512,
-        "maximum_candidates": 32
-      },
-      "limits": {
-        "maximum_document_chars": 8388608,
-        "maximum_cluster_chars": 268435456,
-        "max_cluster_size": 100000
-      },
-      "keep_fuzzy_duplicates": false
-    },
-    "decontamination": {
-      "mode": "word_ngram",
-      "ngram_length": 13,
-      "stride": 0,
-      "paragraph_delimiter": "\n\n",
-      "overlap_threshold": 0.5,
-      "min_matched_features": 2,
-      "min_short_exact_tokens": 3,
-      "feature_hash": "blake2b_64_big_endian",
-      "estimated_feature_count": 50000000,
-      "false_positive_rate": 1e-09,
-      "common_features": {
-        "source_sample_docs": 5000,
-        "source_common_fraction": 0.005,
-        "source_common_min_abs": 5,
-        "global_sample_docs": 1000000,
-        "global_common_min_abs": 50,
-        "global_common_min_sources": 3,
-        "sample_order": "normalized_shard_then_row"
-      }
-    }
-  },
   "profiles": {
     "marin_default": {
       "version": "2",

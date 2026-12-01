@@ -22,11 +22,13 @@ Parquet footer 的 `total_uncompressed_size` 是列编码未压缩字节数，�
 
 - normalize 的 Parquet 分支通过原生 NeMo Reader 的 Arrow 批接口消费文件，复用同一个已打开的 footer；不再先创建整文件 Pandas、整文件 Arrow 和整文件 Python list。未压缩 JSONL/NDJSON 分支逐物理行读取，保留原文件字节偏移；验收仅缓存被引用行的偏移，不为全部原始行创建索引。最终规范化结果及当前发布检查仍有总量边界。
 - 一次 select 只读取输入一次，复用原生 `Filter`、`Modify`、`ParquetWriter` 产生保留、排除及决定记录。三个 channel 继续分别验收；任一缺失、重复或数量不守恒都拒绝发布。
-- 内容 XXH3 通过原生 `Score` 计算一次，再用 `Modify` 复制到两个身份字段；不会用其他哈希替代 Marin 的内容 ID。
+- 原生 `Score` 在正文变换后计算 XXH3，再用 `Modify` 复制到身份字段；源 Adapter 仍会建立初始内容 ID，这不是整条路线只计算一次 hash。后续若去掉重复计算，须保持中间追踪/错误契约，不能换成其他哈希。
 - 属性 join 在 worker 初始化时推断每列 Arrow 类型，在处理每批时只检查和提取本批 ID。避免每批重新扫描全量属性、重建全量 key set。
 - MinHash 输入的字符前缀与 LSH 的 band 十进制键改用 Arrow 原生内核，减少逐文档 Python 字符串和 uint64 列表副本。前缀仍在 CleanText 之前，band 编号、完整 uint64 十进制值和原 cuDF index 保持不变；没有替换 dupekit 哈希、签名、候选与 containment 算法。
 - 去污 common-feature 统计消费按原 shard/row 顺序的迭代器，不再把所有正文按来源另存一份。局部/全局 DF、空文档的采样位置、阈值、证据输出顺序保持一致。计数器、采样证据和 Bloom 仍有内存成本。
 - 流式追踪读取在开始和结束重新校验产物。完整性校验、排除记录、失败 attempt 及父子关系均保留；不靠关闭这些检查换吞吐。
+- 采纳 worker receipt 时，同一父产物的 manifest/原文件定位表在本次采纳前后校验，避免每个 fragment 再完整读取同一份 L0。校验清单逐行流式消费；压缩/容器 locator 按原文件与 Reader 政策分组重放，不逐条重复解压。
+- WARC 复用原生 iterator 的流式记录读取；plain text 不初始化 HTML 依赖。压缩输入实行累计解码预算、单记录预算和容器成员预算，超预算整次失败，不截断或发布部分 L1。Parquet 行批仍不是 RSS 上限，详见[阶段①参数](parameters/01-normalize.md)。
 
 新增工程参数：
 
@@ -63,13 +65,15 @@ Arrow 前缀与 band 键只减少 CPU 中间对象；dupekit、主机到 GPU 传
 - 监测 cgroup 的 `anon`、`file`、`inactive_file`、OOM 事件及 swap，而不只看 `memory.current`；文件缓存占满 cgroup 不能直接解释为同等数量的不可回收进程内存。
 - 共享盘小文件和大量 stat/open/close 可能先于带宽饱和。合并写出的工程优化必须保留 logical shard、文档 locator、所有决定和确定性顺序；不能合并后悄悄改变 DF 采样。限制同时打开的 writer；不让所有 worker 同时扫描整个文件目录。
 - 默认数据、代码、缓存、日志、临时文件和恢复状态位于个人 `/mnt/shared/user/<用户名>/`。只有本任务实测存在高频反复热读，才选择具体热读对象放到个人 fastshared，记录依据、原件 SHA 和缓存路径；不默认把所有产物迁过去。
-- 团队目录只在明确授权的具体路径和产物范围内写入。本任务的评测下载授权仅覆盖 `/mnt/shared/team/Data/Curator/eval_bench`，不能扩大到 L0–L4。
+- 团队目录只在当前任务明确授权的具体路径和产物范围内写入；`/mnt/shared/team/Data/Curator/eval_bench` 是位置约定，不是向该目录或 L0–L4 写入的自动授权。
 
 ## 依赖兼容性
 
 对齐 Marin 的方法和超参数，不等于复制其整套 Python 环境。例如 Marin 的 eval 环境固定 Pandas 2.2.2，而 NeMo 使用的 Ray Data 2.57 及以上要求 Pandas ≥ 2.2.3；强行合并会导致依赖解析冲突。执行环境以当前 NeMo 的依赖约束和锁文件解析，外部 eval 提取器使用单独环境并记录版本。不要通过忽略依赖检查混装；CPU 测试也不能替代 cuDF、dupekit 和 GPU 生命周期验证。
 
 Xenna 监控依赖 Ray State API，需要 `ray[default]` 及可用的 dashboard 服务。直接 `ray.init(include_dashboard=False)` 会让 State API 查询失败；NeMo `RayClient(include_dashboard=False)` 只关闭 Prometheus/Grafana 发现，不等于关闭 Ray dashboard。连接现有集群时核对实际服务状态。
+
+Ray 的 session/socket 路径还受 Linux Unix socket 路径长度上限约束；很长的个人产物路径可能使 dashboard 启动失败。`RAY_TMPDIR` 是 Ray 默认临时目录的父路径，显式 `temp_dir` 是本次 head 的临时根；二者应使用本任务独占的短路径。必要时把仅运行期间使用的 socket 放在节点本地短目录，运行日志与检查证据归档回个人 shared，退出时只清理本任务的服务与临时目录。正文、快照、模型与恢复状态仍按持久化目录规则保存。
 
 ## 完成大规模 L0 → L2 前仍需接通
 
@@ -91,3 +95,23 @@ Xenna 监控依赖 Ray State API，需要 `ray[default]` 及可用的 dashboard 
 每阶段记录耗时、输入/输出字节与记录数、吞吐、p50/p95/p99 任务时长、最大 RSS、OOM、读写带宽、元数据操作、spill 字节、打开文件数、重试和尾任务。吞吐明确用 documents/s 或输入字节/s；测试数据、缓存冷热状态、资源和测量范围一并记录。单算子的改善不能当作整条 pipeline 的加速比。
 
 先跑边界样本与失败注入，再跑单节点 1/2/4/8 worker，看到 I/O、内存或尾任务限制后再扩节点。关闭验收、降低去污范围、改变 MinHash 参数、随机替换 DF 样本或丢弃失败分片，都不是性能优化。
+
+## Infra 贡献路线
+
+README 的贡献 infra 入口指向本页；提交时明确改的是文件规划/Reader 批次、NeMo Stage 资源、join/索引、不可变提交，还是下述实验队列。先保存同一冻结输入的基线，再改一个瓶颈；交付代码、完整参数、资源/吞吐/RSS/尾延迟、失败恢复证据，以及正文、保留/排除集合、原因和 DF 样本的前后差异。真实语义差异走方法验收，不能混在“纯性能”结论中。
+
+`validation-plan --kind infrastructure` 只列工程检查。L0–L2 的工程实测与差异报告在仓库外提交，并引用实际输入/输出与配置指纹；当前 `validation_protocol/validation_result` 的通过签发仍针对有固定 eval 的 L3/L4 模型方法实验，工程报告的自动签发尚未接线。纯 CPU 参数/分片验证无需虚构 Base checkpoint 或 token budget，也不授予数据升级或训练资格。
+
+格式和来源支持是两个独立轴：能解开 JSONL 压缩包不等于已经完成来源转换。批量增加 worker 前，先检查单个来源是否需要多个 Marin 逻辑分片、最长单行/解码体积、并发 writer、spill 与全局验收的峰值内存。当前多分片/分布式 join 尚未接通，不能靠放大记录预算或逐文件独立发布绕过。
+
+## 独立 Proxy 队列接口
+
+L3/训练执行不属于本轮 L0–L2 验收。`proxy_dispatch.dispatch_trials` 仅提供已有 Ray 集群上的薄调度 API：每个 slot 领取一个 trial，在同一 slot 内连续执行 train→evaluate，结果持久化后再取下一项；不用等待全体训练结束。Ray 负责跨节点资源放置，不额外复制一套集群调度器。
+
+0.9.0 已在真实 Ray 的 CPU 合成任务验证独立完成/失败、无资源时排队超时，以及报告落盘失败时停止且不关闭共享集群。没有运行实际训练、多节点或 GPU；完整验证范围见 [MARIN_ALIGNMENT.md](MARIN_ALIGNMENT.md#090-的实际验证范围)。
+
+`trial_id` 是冻结候选的唯一字符串，`execute(trial)` 是训练/评测 Adapter，`on_result(report)` 必须先通过产物接口保存 Parquet 报告；回调失败立即停止派发。完整资源/超时建议值在[阶段④ JSON](configs/stages/04-tokenize-mix.json)，定义见[阶段④参数](parameters/04-tokenize-mix.md)。`workers` 是同时预约的 slot 数；`gpus_per_worker=1` 预约整卡，0 仅供 CPU 验证；`queue_timeout_s` 从 slot 提交资源预约起计，`trial_timeout_s` 从实际开始该 trial 起计，不是全项目阶段截止时间。
+
+Actor 失败/超时单独记录，有限重建空闲 slot，不自动把失败 trial 换 seed 重跑。重启 coordinator 前由调用者读取已持久化报告并选择未完成的冻结 trial；此 API 不提供调度 journal 或跨进程自动恢复。只销毁本次创建的 actor，不关闭共享 Ray 集群。
+
+真实 Megatron/评测命令尚未接入此 API。外部进程必须有独立进程组、终止/检查点监督和孤儿进程清理证据后才能接入；仅杀 Ray actor 不是外部 GPU 进程已经释放的证明。验收需覆盖快慢 trial 独立完成、排队超时、进程失败、持久化失败和 coordinator 恢复，再做真实单卡/多节点验证。CPU callback 检查不能代替训练调度验收。

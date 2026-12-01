@@ -19,8 +19,10 @@ from .contracts import ContractError, require_eval
 from .extensions import component_catalog
 from .inputs import resolve_l0_inputs, resolve_l1_inputs
 from .profiles import source_profile
-from .raw_formats import raw_format, require_normalization_reader
+from .raw_formats import raw_format, raw_layout, require_normalization_reader
 from .source_adapter import read_jsonl_records, require_normalization_partition
+from .source_readers import read_records, reject_eval_reference
+from .source_recipes import needs_raw_text, validate_source_scope
 
 STOPS = ("ingest", "normalize", "clean", "dedup", "decontam")
 
@@ -120,6 +122,8 @@ def _input_specs(
             specs.append(
                 {
                     **sources[metadata["source_id"]],
+                    "role": metadata.get("role", "training"),
+                    "sealed_files": metadata["files"],
                     "files": [
                         str(store.root / ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}")
                         for entry in metadata["files"]
@@ -134,7 +138,9 @@ def _jsonl_metadata(source: dict[str, Any], path: Path, maximum: int) -> tuple[d
     count, warnings = 0, []
     rows_exact = True
     has_text = has_id = has_object = False
-    for _, payload, error in read_jsonl_records(path, {"file_order": 0, "name": path.name}):
+    for _, payload, error in read_jsonl_records(
+        path, {"file_order": 0, "name": path.name}, reader=source.get("reader")
+    ):
         count += 1
         if isinstance(payload, dict) and error is None:
             has_object = True
@@ -143,7 +149,7 @@ def _jsonl_metadata(source: dict[str, Any], path: Path, maximum: int) -> tuple[d
         if count > maximum:
             rows_exact = False
             break
-    if rows_exact and has_object and not has_text:
+    if rows_exact and has_object and not has_text and needs_raw_text(source):
         msg = f"Missing text_field={source.get('text_field', 'text')!r} in {path}"
         raise ContractError(msg)
     if not has_id:
@@ -154,23 +160,68 @@ def _jsonl_metadata(source: dict[str, Any], path: Path, maximum: int) -> tuple[d
 def _parquet_metadata(source: dict[str, Any], path: Path) -> tuple[dict[str, Any], list[str]]:
     warnings = []
     with pq.ParquetFile(path) as parquet:
+        reject_eval_reference(parquet)
         text_field = source.get("text_field", "text")
-        if text_field not in parquet.schema_arrow.names:
+        if text_field not in parquet.schema_arrow.names and needs_raw_text(source):
             msg = f"Missing text_field={text_field!r} in {path}; a mapping typo must not silently reject every row"
             raise ContractError(msg)
         if source.get("id_field", "id") not in parquet.schema_arrow.names:
             warnings.append(f"{path.name}: source ID column absent; raw location remains the business identity")
         return {
             "rows": parquet.metadata.num_rows,
-            "text_type": str(parquet.schema_arrow.field(text_field).type),
+            "text_type": str(parquet.schema_arrow.field(text_field).type)
+            if text_field in parquet.schema_arrow.names
+            else "constructed_by_source_recipe",
         }, warnings
 
 
-def _inspect_source(
+def _extraction_metadata(source: dict[str, Any], path: Path, maximum: int) -> tuple[dict[str, Any], list[str]]:
+    from .source_readers import reader_policy
+
+    count, exact, html_checked = 0, True, False
+    for locator, payload, issue in read_records(path, {"file_order": 0, "name": path.name}, source, extract=False):
+        if (
+            not html_checked
+            and not issue
+            and isinstance(payload, dict)
+            and (
+                locator["format"] == "html"
+                or (
+                    locator["format"] == "warc"
+                    and (payload.get("content_type") or "text/html").split(";", 1)[0].strip().lower()
+                    in {"text/html", "application/xhtml+xml"}
+                )
+            )
+        ):
+            from nemo_curator.stages.text.download.common_crawl.extract import CommonCrawlHTMLExtractor
+
+            policy = reader_policy(source.get("reader"))
+            CommonCrawlHTMLExtractor(
+                algorithm=policy["html_extractor"], algorithm_kwargs=policy["html_extractor_kwargs"]
+            )
+            html_checked = True
+        count += 1
+        if count > maximum:
+            exact = False
+            break
+    return {
+        "rows": count,
+        "rows_exact": exact,
+        "schema_check": "record_level_during_extraction",
+        "html_extractor_checked": html_checked,
+    }, []
+
+
+def _inspect_source(  # noqa: C901
     source: dict[str, Any], until: str, maximum_records: int, maximum_bytes: int
 ) -> tuple[dict[str, Any], list[str]]:
     files, warnings, rows = [], [], 0
     rows_exact = True
+    if until != "ingest" and source.get("role", "training") != "training":
+        msg = "Evaluation references must remain outside the training pipeline"
+        raise ContractError(msg)
+    if until != "ingest":
+        validate_source_scope(source, source.get("sealed_files"))
     for name in sorted(source["files"]):
         path = Path(name).resolve(strict=True)
         if path.is_relative_to(REPOSITORY):
@@ -181,16 +232,17 @@ def _inspect_source(
         if until == "ingest":
             continue
         path = Path(item["path"])
-        kind = require_normalization_reader(path)
+        require_normalization_reader(path)
         if item["bytes"] > maximum_bytes:
             msg = f"Input {path} exceeds max_input_bytes={maximum_bytes}; do not parse it before planning its size"
             raise ContractError(msg)
         if rows_exact:
-            metadata, notes = (
-                _jsonl_metadata(source, path, maximum_records - rows)
-                if kind == "jsonl"
-                else _parquet_metadata(source, path)
-            )
+            if raw_layout(path) == ("parquet", None):
+                metadata, notes = _parquet_metadata(source, path)
+            elif raw_layout(path) == ("jsonl", None):
+                metadata, notes = _jsonl_metadata(source, path, maximum_records - rows)
+            else:
+                metadata, notes = _extraction_metadata(source, path, maximum_records - rows)
             item.update(metadata)
             warnings.extend(notes)
             rows += item["rows"]
@@ -332,7 +384,7 @@ def preflight(
         limit_errors, limit_warnings = _check_limits(inspected, maximum, maximum_bytes)
         errors.extend(limit_errors)
         warnings.extend(limit_warnings)
-    except (ValueError, OSError, KeyError) as exc:
+    except (ValueError, OSError, KeyError, ImportError, TypeError) as exc:
         errors.append(str(exc))
     if not static_only:
         errors.extend(_runtime(required_gpu, until in {"dedup", "decontam"}, rules))

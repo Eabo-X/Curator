@@ -11,8 +11,9 @@ import pyarrow.parquet as pq
 from .contracts import PROTECTED_COLUMNS, ArtifactRef, assert_level, digest
 from .dedup import content_id
 from .quality import assign_buckets, ensemble_max_buckets
-from .raw_formats import raw_format, require_normalization_reader
+from .raw_formats import raw_layout
 from .reports import domain_mapping, quality_policies, require, resolve_report
+from .source_readers import read_records
 
 if TYPE_CHECKING:
     from .artifacts import Snapshot
@@ -101,15 +102,57 @@ def _raw(snapshot: Snapshot, metadata: dict[str, Any]) -> None:
     )
 
 
-def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, allow_blank: bool = False) -> None:
+def _raw_origins(proofs: dict) -> dict:
     raw = {
         manifest["metadata"].get("source_snapshot_id"): (ref, manifest["metadata"])
         for ref, manifest in proofs.values()
         if manifest["metadata"].get("level") == "L0"
     }
     require(bool(raw), "A corpus must consume a real raw-source ancestry even when its output is empty")
+    require(
+        all(
+            manifest["metadata"].get("role", "training") == "training"
+            for _, manifest in proofs.values()
+            if manifest["metadata"].get("level") == "L0"
+        ),
+        "Protected evaluation inputs cannot be consumed by a training corpus",
+    )
+    return raw
+
+
+def _reader_policies(snapshot: Snapshot, proofs: dict) -> dict:
+    policies = {}
+    for parameters in [
+        snapshot.application.parameters,
+        *(manifest["operation"]["effective_parameters"] for _, manifest in proofs.values()),
+    ]:
+        if isinstance(parameters.get("reader"), dict):
+            policies[digest(parameters["reader"])] = parameters["reader"]
+    return policies
+
+
+def _replay_locators(snapshot: Snapshot, replay: dict) -> None:
+    for raw_ref, entry, policy, wanted in replay.values():
+        source = snapshot.store.root / raw_ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}"
+        remaining = set(wanted)
+        for locator, _, _ in read_records(
+            source, entry, {"source_id": "verification", "reader": policy}, extract=False
+        ):
+            remaining.discard(digest(locator))
+            if not remaining:
+                break
+        require(
+            not remaining, "Extracted locators do not match actual sealed records, archive members or decoded offsets"
+        )
+
+
+def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, allow_blank: bool = False) -> None:
+    raw = _raw_origins(proofs)
+    file_indexes = {key: {item["file_order"]: item for item in origin["files"]} for key, (_, origin) in raw.items()}
     parquet_metadata = {}
     jsonl_locators = []
+    replay = {}
+    policies = _reader_policies(snapshot, proofs)
     for row in rows:
         require(
             {"trace_source_locator", "data_types", "language"} <= set(row),
@@ -120,8 +163,9 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, al
             origin is not None and origin["source_id"] == row["trace_source_id"],
             "Every normalized record must trace to an actually consumed L0 source snapshot",
         )
+        require(origin.get("role", "training") == "training", "Evaluation references cannot enter a training corpus")
         locator = json.loads(row["trace_source_locator"])
-        files = {item["file_order"]: item for item in origin["files"]}
+        files = file_indexes[row["trace_source_snapshot_id"]]
         require(
             isinstance(locator, dict)
             and locator.get("file_order") in files
@@ -129,7 +173,12 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, al
             "Record locator does not refer to a file in its consumed L0 inventory",
         )
         entry = files[locator["file_order"]]
-        if raw_format(entry["name"]) == "jsonl":
+        if "reader_policy_sha256" in locator:
+            policy_id = locator["reader_policy_sha256"]
+            require(policy_id in policies, "An extracted record must consume the exact declared reader policy")
+            key = raw_ref.artifact_id, entry["file_order"], policy_id
+            replay.setdefault(key, [raw_ref, entry, policies[policy_id], {}])[3][digest(locator)] = locator
+        elif raw_layout(entry["name"]) == ("jsonl", None):
             source = snapshot.store.root / raw_ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}"
             index = locator.get("row_index")
             if type(index) is int and index >= 0:
@@ -151,6 +200,7 @@ def _origins(snapshot: Snapshot, rows: list[dict[str, Any]], proofs: dict, *, al
             )
     for raw_ref, locator, entry in jsonl_locators:
         _locator_bounds(snapshot, raw_ref, locator, entry, parquet_metadata)
+    _replay_locators(snapshot, replay)
 
 
 def _locator_bounds(
@@ -161,7 +211,11 @@ def _locator_bounds(
         isinstance(index, int) and not isinstance(index, bool) and index >= 0,
         "Source row index must be a nonnegative integer",
     )
-    kind = require_normalization_reader(entry["name"])
+    kind, codec = raw_layout(entry["name"])
+    require(
+        kind in {"parquet", "jsonl"} and codec is None,
+        "Container/extracted records require a frozen reader policy and replay verification",
+    )
     if kind == "parquet":
         source = snapshot.store.root / raw_ref.relative_path / "raw" / f"{entry['file_order']:06d}-{entry['name']}"
         if source not in cache:
@@ -237,6 +291,22 @@ def _l2(snapshot: Snapshot, metadata: dict[str, Any], data: dict, proofs: dict) 
     decon, decon_manifest = _consumed(
         proofs, metadata.get("decontamination_evidence_artifact_id"), "L2 requires its actual decontamination artifact"
     )
+    df_ids = decon_manifest["metadata"].get("df_normalized_source_artifact_ids")
+    require(
+        isinstance(df_ids, list)
+        and bool(df_ids)
+        and len(set(df_ids)) == len(df_ids)
+        and df_ids == decon_manifest["operation"]["effective_parameters"].get("df_normalized_source_artifact_ids")
+        and set(df_ids) <= {value["artifact_id"] for value in decon_manifest["inputs"]},
+        "Marin DF must consume and identify its actual frozen normalized source views",
+    )
+    for identity in df_ids:
+        _, df_manifest = _consumed(proofs, identity, "A normalized DF source was not consumed")
+        require(
+            df_manifest["metadata"].get("normalization_order_status") == "completed"
+            and df_manifest["operation"]["name"].startswith(("nemo_normalization_order:", "normalize:")),
+            "DF cannot use a post-cleaning or post-dedup substitute",
+        )
     require(
         mark_manifest["metadata"].get("processing_role") == "dedup_detection"
         and mark_manifest["metadata"].get("dedup_reference_pool_artifact_id") == pool.artifact_id

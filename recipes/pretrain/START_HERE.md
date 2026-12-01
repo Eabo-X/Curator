@@ -7,9 +7,9 @@
 | 项目 | 当前要求 | 不满足时怎么做 |
 | --- | --- | --- |
 | 原始格式 | L0 原样保留 JSONL、WARC、Parquet、压缩包等上游格式与字节，附来源、版本和 SHA-256 | `--until ingest` 不解析记录、不解压、不要求正文列；不能把提取正文或 Parquet binary 包装当作上游原件。 |
-| 归一化格式 | 当前支持未压缩 JSONL/NDJSON 与 Parquet，归一化后统一为 Parquet L1 | WARC/HTML/PDF/JSON 数组及压缩文件先封存 L0，再接保留来源的 NeMo Reader/提取 Adapter；缺少 Adapter 时不能发布 L1。 |
-| 输入正文 | normalize 时配置 `text_field` 指向真实字段；原 ID 可缺失，位置追踪仍必须存在 | Parquet 预检查正文列，JSONL 由有界扫描和逐记录归一化检查；文本为数字/bytes 时按 Marin 转为字符串。结构化对话、代码仓库、agent trace 应先声明合适的通用 Adapter。 |
-| 规模 | 默认 `max_records=5000`、`max_input_bytes=67108864`（64 MiB）；记录上限允许调到 100000 | 这是有界协调器，不能承诺任意规模。字节上限按压缩文件计，不保证解压后的内存上限。单来源总行数和合流结果都受限；只把同一来源拆成更多文件不能解除来源总量限制。生产流式/大簇集成仍待完成；按 Marin 256 MiB 公式需多片的 normalize 目前也会停止。 |
+| 归一化格式 | 支持Parquet、JSONL/NDJSON、JSON、HTML/text、WARC/ARC，含gzip/bz2/xz/zstd及ZIP/TAR，归一化为Parquet L1 | 使用所需NeMo可选依赖与[Reader边界](parameters/01-normalize.md)；PDF/OCR、未知格式先封存L0，不能改后缀绕过。 |
+| 输入正文 | 先按[来源配方](SOURCE_RECIPES.md)选择现成正文、题答、消息或仓库构造；原 ID 可缺失，位置追踪必须存在 | 构造在非空、内容 ID 和源内 exact 之前；现成标量正文按 Marin 转换。不要把结构化列表直接 str()，也不要把 Numina 专有有效性字段套到所有 Math 数据。 |
+| 规模 | 默认 `max_records=5000`、`max_input_bytes=67108864`（64 MiB）；记录上限允许调到 100000 | 这是有界协调器，不能承诺任意规模。物理字节预算与Reader解码预算分别检查，Parquet row group/RSS仍需单独规划。单来源总行数和合流结果都受限；只把同一来源拆成更多文件不能解除来源总量限制。生产流式/大簇集成仍待完成；按 Marin 256 MiB 公式需多片的 normalize 目前也会停止。 |
 | 环境 | 正式运行需要 Linux、同一 fork 的 NeMo 和 recipe；默认源内 exact 需要 CUDA/RAPIDS | `preflight --static-only` 可在其他平台查文件/配置，但不替代正式运行。不要改平台检测或换 CPU 引擎冒充主线。 |
 | 数据位置 | 原件、配置、tracking_root、报告和模型均在源码仓库外；默认输出到个人持久盘 | `team/Data` 及其后代/别名默认只读；写入具体团队产物须有当前持续任务中的明确授权，不能用试写探测权限。个人目录不覆盖旧产物。 |
 | Eval | 处理到 `clean` 不需要 eval；到 `dedup` 要固定原参考 Pool；到 `decontam` 必须有完整 sealed 实际 eval | 用户提供的联合目录已接入；完整实际材料尚未封存，L2 和之后的真实运行继续等待。 |
@@ -18,7 +18,7 @@
 
 1. 在已有 Linux 环境安装**当前 fork**的 NeMo 所需 extras，再安装同一 checkout 的 recipe：`python -m pip install -e recipes/pretrain`。默认 normalize 需 `deduplication_cuda12`；只装 recipe 不会安装 NeMo/CUDA。具体依赖与执行器要求见[主指南](README.md#开始前管线运行条件与执行边界)。
 2. 将 [configs/main.json](configs/main.json) 复制到仓库外，如 `/absolute/path/my-run.json`。填写 `tracking_root` 和每个来源的 `source_id/revision/files/text_field/id_field/language/data_types/processing_profile`；定义与例子见[参数说明](PARAMETERS.md#配置选择与来源差异)。`files` 使用实际上游原文件路径，不能照抄占位路径；只封存时不要求这些文件已经是 Parquet。
-3. 选择版本化处理政策。首次接入使用 `processing_profile=marin_default`；它不会自动启用下面的启发式过滤。需要额外规则时，在 `extensions.rules` 选择已登记组件，并明确适用语种和类型。
+3. 查看[四阶段参数文件及定义](PARAMETERS.md#每个阶段从哪个文件开始)，按需复制到仓库外并在stage_parameters选择。每阶段参数都须审查；来源差异用profile/reader覆盖，不能在算法中按路径特判。选择版本化处理政策。首次接入使用 `processing_profile=marin_default`；它不会自动启用下面的启发式过滤。需要额外规则时，在 `extensions.rules` 选择已登记组件，并明确适用语种和类型。
 4. 先查参数与真实输入，再运行：
 
 ```bash
@@ -29,7 +29,7 @@ python -m curator_pretrain run --config /absolute/path/my-run.json --until clean
 
 5. 从返回的 ArtifactRef 用 `inspect` 核对 manifest，用 `trace` 回溯保留/排除记录。检查全部 `data/rejected/errors/decisions/lineage`；输出都是 Parquet。确认保留数、排除数、错误数和来源范围，交付固定引用。具体命令见[结果检查](README.md#a5-检查产物与回溯记录)。
 
-上述 `clean` 命令适用于已接线的 JSONL/NDJSON、Parquet；WARC、压缩包等尚无 normalize Adapter 的原件，先把停止点改为 `ingest`，不要改写或改后缀。
+上述clean命令适用于已接线的文本Reader；HTML/WARC复用NeMo提取器，压缩和容器记录保留可重放的原件定位。当前仍是有界运行；未知格式先停在ingest，不改写或改后缀。
 
 `preflight` 在 `ingest` 只检查原文件位置和物理字节预算，不解压、不解析记录；`normalize` 起检查 Parquet metadata/正文列，或有界扫描未压缩 JSONL 的物理行。它还检查冻结输入、参考范围、规则参数和可发现的运行依赖，不启动 Ray、不下载模型、不授予训练资格。`selected_rule_policy` 显示实际选择；`effective_rule_filters` 展开内置规则参数，自定义组件依其自身定义校验。`--static-only` 跳过运行环境要求，成功也不表示可以在本机执行主线。输出有 `errors` 时退出码为 2，禁止继续；`static_checks_passed` 只说明所列前置检查通过，不代表 GPU、NFS 或逐条内容已经验收。
 

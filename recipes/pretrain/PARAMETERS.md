@@ -1,6 +1,21 @@
 # 主流程参数与 Marin 对齐规则
 
-本文件定义贡献者每一步需要填写或审查的参数。[main.json](configs/main.json) 是运行入口；[marin-profiles.json](configs/marin-profiles.json) 是 normalize、dedup、decontam 的集中语义配置。参考固定为 Marin `e19b29901a8da95c5898d38973448ecf61509fa2`，不是随上游 main 自动变化的默认值。所有有效配置、profile 内容与 SHA-256 进入运行记录和恢复校验。
+本文件定义贡献者每一步需要填写或审查的参数。[main.json](configs/main.json) 是运行入口；四阶段建议值分别从下表JSON实际加载；[marin-profiles.json](configs/marin-profiles.json)只保留具名来源策略、版本和覆盖，不重复保存默认值。参考固定为 Marin `e19b29901a8da95c5898d38973448ecf61509fa2`，不是随上游 main 自动变化的默认值。所有有效配置、profile 内容与 SHA-256 进入运行记录和恢复校验。
+
+## 每个阶段从哪个文件开始
+
+| 阶段 | 实际加载的建议参数 | 定义与使用规则 |
+| --- | --- | --- |
+| ① Normalize | [01-normalize.json](configs/stages/01-normalize.json) | [逐项定义](parameters/01-normalize.md) |
+| ② Clean/Dedup/Decontam | [02-clean-dedup-decontam.json](configs/stages/02-clean-dedup-decontam.json) | [逐项定义](parameters/02-clean-dedup-decontam.md) |
+| ③ Quality/20域 | [03-quality-domains.json](configs/stages/03-quality-domains.json) | [逐项定义](parameters/03-quality-domains.md) |
+| ④ Tokenize/CLIMB Mix | [04-tokenize-mix.json](configs/stages/04-tokenize-mix.json) | [逐项定义](parameters/04-tokenize-mix.md) |
+
+每份文件的schema_version是结构版本，stage是1–4阶段编号，version是政策文件版本字符串，parameters包含该阶段的完整参数树。运行配置的stage_parameters为null时选择仓库默认四文件；只替换其中一阶段时，如 `"stage_parameters":{"normalize":"/absolute/path/01-normalize.json"}`。相对路径按工作配置所在目录解析。复制到仓库外再修改，四份有效JSON、版本、SHA-256及展开值均封存进run，恢复必须一致。
+
+优先级：阶段建议文件 → profile覆盖（normalize/dedup/decontam来源策略）或运行配置显式覆盖（execution/limits/quality/domains/tokenization/mix/scheduling）→ source.reader覆盖。后两者用于兼容旧配置；新贡献建议把参数改在所选阶段文件/profile中，main只负责接线。rules由阶段②提供默认，可由extensions.rules显式选择。components展示来源有效profile，run配置保留全部展开值；不能只检查文件名。
+
+修改规则：语种、类型、字段映射、提取策略和来源例外可逐来源登记；共同Pool的MinHash/核验/去污语义不得混合。算法/质量/域结构改动需新版本与配对验证，纯工程参数还需证明保留/排除集合及原因不变。阶段③④的待填写null不能凭空补成已验证资产。正式运行边界见START_HERE。
 
 ## 对齐复查结论与明确差异
 
@@ -26,17 +41,17 @@
 | 参数 | 定义、取值与使用规则 |
 | --- | --- |
 | `processing_profiles` | profile 文件路径；运行配置中为 `null` 时使用本 recipe 随代码发布的文件。复制工作配置到仓库外后，不需要复制默认 profile。要实验新策略时复制并填写新文件的绝对路径。 |
-| `schema_version` | 运行配置与 profile 文件各自的结构版本，当前均为字符串 `1.0`；不同于数据层级语义版本 `2.0`。 |
+| `schema_version` | 运行配置与 profile 文件各自的结构版本，分别为字符串 `1.0` 和 `1.1`；不同于数据层级语义版本 `2.0`。 |
 | `reference_commit` | profile 对齐的 Marin 完整提交号；当前固定上述版本。修改参考提交需要迁移实现和重新验证。 |
 | `default_profile` | 没有显式选择或来源绑定时使用的具名 profile，当前 `marin_default`。 |
-| `defaults` | 一份完整的语义参数树，由 `normalize`、`dedup`、`decontamination` 三部分组成；下文逐项定义。 |
+| `defaults` | 加载器合成的有效语义树，来自阶段①②参数，再叠加profile覆盖；新schema 1.1文件不保存这个重复字段。旧schema 1.0的defaults仍作为显式覆盖读取并冻结，迁移时核对有效policy哈希。 |
 | `profiles.<name>.version` | 该具名策略的版本字符串。正文处理、保留政策或语义参数改变时发布新版本。 |
 | `profiles.<name>.description` | 策略目的、适用数据及例外说明，不作为执行条件。 |
 | `profiles.<name>.overrides` | 相对 `defaults` 的递归覆盖；未知字段报错，不能以拼错参数得到默认执行。 |
 | `source_bindings` | `source_id → profile 名` 的声明式绑定。只用语义来源身份匹配，不匹配文件名、路径或 level。 |
 | `sources[].processing_profile` | 当前来源显式选择的 profile；优先于 `source_bindings`，为 `null` 时按绑定、默认策略依次解析。最终选择及有效政策保存在记录和 manifest 中。 |
 | `sources[].source_id` | 项目稳定来源身份；不是来源文档原始 ID。原始文档 ID 由 `id_field` 指定。不得通过改名规避政策。 |
-| `sources[].text_field / id_field` | 原始 Parquet 的列名或 JSONL 对象的键名，默认分别是 `text`、`id`；在 normalize 时映射。`ingest` 不解析或要求这些字段。新来源通常先修改这两项，不增加算法分支。 |
+| `sources[].text_field / id_field` | 来源构造后供 normalize 使用的正文/原 ID 列，默认 `text/id`；具名来源配方固定其组合，冲突覆盖拒绝。未知来源的现成正文可填写映射；题答、消息、仓库先查[来源配方参数](SOURCE_RECIPES.md#参数分别由谁维护)。`ingest` 不要求这些列。 |
 | `sources[].revision / files` | 来源可核实版本和上游原始文件列表。文件按原格式、原字节和 SHA-256 封存为 L0；不存在的版本不编造，填 `null` 并说明。 |
 | `sources[].language / data_types / upstream_level` | 语种、实际内容类型列表和外部自报层级。它们不授予本地 L0–L4；完整定义及例子见 README 的标签表。 |
 
@@ -82,11 +97,11 @@ Marin 参考中的 16 个 fuzzy 保留来源绑定在 JSON 的 `source_bindings`
 
 `--until ingest` 只检查原文件位置、物理字节数和封存条件，不解压、解析记录或读取 Parquet footer；`rows=null` 表示未读取记录数，不是零条。真正封存时逐字节复制并核对 SHA-256。`normalize` 起，Parquet 检查 footer 与正文列，未压缩 JSONL/NDJSON 则逐行解析并检查字段，坏行也计入记录预算；超过 `max_records` 后停止扫描并令 `rows_exact=false`，该计数只用于证明超限，不能拿前缀当成完整数据提交。
 
-L0 允许任意上游原始格式。现有 normalize Reader 支持未压缩 JSONL/NDJSON 和 Parquet；WARC、压缩 JSONL、压缩包等先用 `--until ingest` 保存，再接保留来源定位的 NeMo 提取/Reader Adapter。不能改后缀或用 Parquet binary 包装冒充已支持的正文输入。格式选择属于执行适配，不改变 Marin 的正文、去重或去污参数。
+L0允许任意上游原始格式。现有normalize支持Parquet、JSONL/NDJSON、JSON对象/数组、HTML、text、WARC/ARC，以及gzip/bz2/xz/zstd和ZIP/TAR容器；正文提取和Parquet读写复用原生NeMo。依赖与字节/成员边界见阶段①参数页。PDF/OCR等未接线格式仍停在L0。不能改后缀或用 Parquet binary 包装冒充已支持的正文输入。格式选择属于执行适配，不改变 Marin 的正文、去重或去污参数。
 
 ## L0 → L1：Normalize
 
-语义配置位于 `defaults.normalize`；来源字段映射仍在 `sources`。
+建议语义值在阶段①的parameters.normalize；加载后出现在有效profile的policy.normalize中。来源字段映射仍在sources。
 
 | 参数 | 定义与默认值 | 调整影响 |
 | --- | --- | --- |

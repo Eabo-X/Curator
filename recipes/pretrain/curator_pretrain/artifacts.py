@@ -138,6 +138,16 @@ def capture_code(repository: Path, recipe_dir: Path) -> tuple[dict[str, Any], by
         "nemo-curator",
         "ray",
         "cosmos-xenna",
+        "warcio",
+        "resiliparse",
+        "trafilatura",
+        "jusText",
+        "pycld2",
+        "zstandard",
+        "lxml",
+        "lxml_html_clean",
+        "beautifulsoup4",
+        "charset_normalizer",
         "pandas",
         "transformers",
         "packaging",
@@ -760,26 +770,27 @@ class ArtifactStore:
             msg = "File inventory checksum mismatch"
             raise ContractError(msg)
         listed, counts = set(), {}
-        for line in inventory.read_text().splitlines():
-            item = json.loads(line)
-            _validate_payload_format(Path(item["path"]), manifest["metadata"])
-            listed.add(item["path"])
-            payload = (folder / item["path"]).resolve(strict=True)
-            if (
-                not payload.is_relative_to(folder)
-                or payload.stat().st_size != item["bytes"]
-                or file_sha256(payload) != item["sha256"]
-            ):
-                msg = f"Artifact payload mismatch: {item['path']}"
-                raise ContractError(msg)
-            if Path(item["path"]).parts[0] != "raw" and payload.suffix == ".parquet":
-                actual_rows = pq.ParquetFile(payload).metadata.num_rows
-                if actual_rows != item.get("rows"):
-                    msg = "Parquet row count does not match inventory"
+        with inventory.open(encoding="utf-8") as stream:
+            for line in stream:
+                item = json.loads(line)
+                _validate_payload_format(Path(item["path"]), manifest["metadata"])
+                listed.add(item["path"])
+                payload = (folder / item["path"]).resolve(strict=True)
+                if (
+                    not payload.is_relative_to(folder)
+                    or payload.stat().st_size != item["bytes"]
+                    or file_sha256(payload) != item["sha256"]
+                ):
+                    msg = f"Artifact payload mismatch: {item['path']}"
                     raise ContractError(msg)
-                channel = Path(item["path"]).parts[0]
-                if channel in CHANNELS:
-                    counts[channel] = counts.get(channel, 0) + actual_rows
+                if Path(item["path"]).parts[0] != "raw" and payload.suffix == ".parquet":
+                    actual_rows = pq.ParquetFile(payload).metadata.num_rows
+                    if actual_rows != item.get("rows"):
+                        msg = "Parquet row count does not match inventory"
+                        raise ContractError(msg)
+                    channel = Path(item["path"]).parts[0]
+                    if channel in CHANNELS:
+                        counts[channel] = counts.get(channel, 0) + actual_rows
         if counts != manifest["counts"]:
             msg = "Physical table counts do not match the artifact manifest"
             raise ContractError(msg)

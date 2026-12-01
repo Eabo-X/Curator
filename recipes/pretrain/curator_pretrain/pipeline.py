@@ -141,6 +141,7 @@ class MainPipeline(TrackedRun):
             file_paths=paths,
             files_per_partition=1,
             file_extensions=sorted({Path(path).suffix for path in paths}),
+            filter_by_extension=False,
             include_file_size=True,
         )
         tasks = BaseStageAdapter(planner).process_batch([EmptyTask()])
@@ -224,12 +225,18 @@ class MainPipeline(TrackedRun):
         from nemo_curator.stages.text.filters.score_filter import Score
         from nemo_curator.stages.text.modifiers.modifier import Modify
 
-        from .curator_stages import MarinWhitespaceModifier, SourceNormalizationReader
+        from .curator_stages import FinalizeSourceNormalization, MarinWhitespaceModifier, SourceNormalizationReader
         from .dedup import content_id
+        from .source_recipes import source_binding, validate_source_scope
 
         provenance = self.store.verify(raw)["metadata"]
+        if provenance.get("role", "training") != "training" or source.get("role", "training") != "training":
+            msg = "Evaluation references cannot be normalized into the training Pool"
+            raise ContractError(msg)
         root = self.store.root / raw.relative_path
         profile = source_profile(self.config, source["source_id"])
+        preparation = source_binding(source)
+        validate_source_scope(source, provenance["files"])
         require_normalization_partition(
             sum(item["bytes"] for item in provenance["files"]),
             profile["policy"]["normalize"]["target_partition_bytes"],
@@ -241,20 +248,24 @@ class MainPipeline(TrackedRun):
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             tasks = self._tasks(list(files), files)
+            adapter = SourceNormalizationReader(
+                source=source,
+                provenance=provenance,
+                raw_root=str(root),
+                context=self._context(snapshot, raw.artifact_id),
+                maximum_records=self.max_records,
+                profile=profile,
+                defer_preparation=True,
+                batch_rows=self.config.get("execution", {}).get("parquet_batch_rows", 1024),
+                arrow_use_threads=self.config.get("execution", {}).get("arrow_use_threads", False),
+            )
             outputs = self._run_tasks(
                 snapshot,
                 tasks,
                 [
-                    SourceNormalizationReader(
-                        source=source,
-                        provenance=provenance,
-                        raw_root=str(root),
-                        context=self._context(snapshot, raw.artifact_id),
-                        maximum_records=self.max_records,
-                        profile=profile,
-                        batch_rows=self.config.get("execution", {}).get("parquet_batch_rows", 1024),
-                        arrow_use_threads=self.config.get("execution", {}).get("arrow_use_threads", False),
-                    ),
+                    adapter,
+                    *preparation.build(),
+                    FinalizeSourceNormalization(adapter),
                     Modify(
                         modifier_fn=MarinWhitespaceModifier(profile["policy"]["normalize"]["max_whitespace_run_chars"])
                     ),
@@ -272,6 +283,9 @@ class MainPipeline(TrackedRun):
             if total > self.max_records:
                 msg = "Source exceeds the current coordinator record bound; distributed tracking joins are pending"
                 raise ContractError(msg)
+            if snapshot.counts["errors"]:
+                msg = "Source parsing/construction has errors; preserve this failed attempt and repair the source contract before publishing L1"
+                raise ContractError(msg)
             require_normalized_output(total, snapshot.counts["data"], source.get("text_field", "text"))
             return {
                 "level": "L1",
@@ -282,6 +296,8 @@ class MainPipeline(TrackedRun):
                 "error_records": snapshot.counts["errors"],
                 "eligible_for_training": False,
                 "processing_profile": profile,
+                "reader": source["reader"],
+                "source_recipe": source["resolved_source_recipe"],
                 "source_local_exact_status": "pending"
                 if profile["policy"]["normalize"]["dedup_mode"] == "exact"
                 else "disabled_by_profile",
@@ -291,6 +307,9 @@ class MainPipeline(TrackedRun):
             key: source.get(key) for key in ("source_id", "text_field", "id_field", "language", "data_types")
         }
         parameters["processing_profile"] = profile
+        parameters["reader"] = source["reader"]
+        parameters["source_recipe"] = source["resolved_source_recipe"]
+        parameters["source_preparation_component"] = preparation.describe()
         mapped = self._execute("nemo_normalize:" + source["source_id"], parameters, (raw,), apply)
         selected = mapped
         if profile["policy"]["normalize"]["dedup_mode"] == "exact":
@@ -569,7 +588,10 @@ class MainPipeline(TrackedRun):
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             rows = self.store.read_rows(parent)
-            exact = {a["trace_record_id"]: a for a in exact_attributes(rows, snapshot.work / "native-exact")}
+            exact = {
+                a["trace_record_id"]: a
+                for a in exact_attributes(rows, snapshot.work / "native-exact", normalized_order=True)
+            }
             candidates = candidate_attributes(rows, snapshot.work / "native-fuzzy", MinHashParams(**policy["minhash"]))
             verified = verify_candidates(
                 rows, candidates, ClusterDedupParams(**policy["verification"]), **policy["limits"]
@@ -617,7 +639,14 @@ class MainPipeline(TrackedRun):
             }
 
         marked = self._execute(
-            "nemo_marin_dedup", {"policy": policy, "reference_pool": reference.to_dict()}, (parent,), apply
+            "nemo_marin_dedup",
+            {
+                "policy": policy,
+                "reference_pool": reference.to_dict(),
+                "exact_order": "source_normalized_content_trace",
+            },
+            (parent,),
+            apply,
         )
         return self._select(
             "nemo_marin_dedup_select",
@@ -644,6 +673,7 @@ class MainPipeline(TrackedRun):
             keep_uncontaminated,
             load_bloom,
             marker,
+            normalized_df_inputs,
         )
 
         evaluation = require_eval(self.config.get("eval_manifest"), catalog_path=self.config.get("eval_catalog"))
@@ -655,11 +685,22 @@ class MainPipeline(TrackedRun):
             raise ContractError(msg)
         policy = common_policy(self.config)["decontamination"]
         dedup_evidence = self.store.verify(parent)["metadata"]["dedup_evidence_artifact_id"]
+        df_sources = normalized_df_inputs(self.store, sample)
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
-            cache = build_eval_index(evaluation, snapshot.work / "eval-index", policy, self._executor())
+            cache = build_eval_index(
+                evaluation,
+                snapshot.work / "eval-index",
+                policy,
+                self._executor(),
+                batch_rows=self.config["resolved_stage_parameters"]["parameters"]["eval_reference"]["batch_rows"],
+            )
             drops, evidence = common_feature_drop_sets(
-                self.store.iter_rows(sample, columns=["trace_record_id", "trace_source_id", "text"]),
+                (
+                    row
+                    for ref in df_sources
+                    for row in self.store.iter_rows(ref, columns=["trace_record_id", "trace_source_id", "text"])
+                ),
                 load_bloom(str(cache), file_sha256(cache)),
                 policy,
             )
@@ -688,6 +729,7 @@ class MainPipeline(TrackedRun):
                 "deduplication_status": "completed",
                 "decontamination_status": "detected",
                 "processing_role": "decontamination_detection",
+                "df_normalized_source_artifact_ids": [ref.artifact_id for ref in df_sources],
                 "selection_status": "pending",
                 "eligible_for_training": False,
                 "evaluation_manifest_sha256": evaluation["manifest_sha256"],
@@ -701,8 +743,9 @@ class MainPipeline(TrackedRun):
                 "eval_manifest": evaluation,
                 "sample_pool": sample.to_dict(),
                 "reference_pool": reference.to_dict(),
+                "df_normalized_source_artifact_ids": [ref.artifact_id for ref in df_sources],
             },
-            (parent, sample),
+            tuple({ref.artifact_id: ref for ref in (parent, sample, *df_sources)}.values()),
             apply,
         )
         return self._select(

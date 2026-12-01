@@ -13,12 +13,43 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ._vendor.marin_decon import NGramConfig, _bloom_hash, _document_overlap_and_matches, _extract_features
-from .contracts import ContractError, file_sha256
+from .contracts import ArtifactRef, ContractError, digest, file_sha256
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Iterable, Iterator
 
     from nemo_curator.backends.base import BaseExecutor
+
+    from .artifacts import ArtifactStore
+
+
+def normalized_df_inputs(store: ArtifactStore, parent: ArtifactRef) -> tuple[ArtifactRef, ...]:
+    """Resolve actual normalized views, before optional cleaners and selection."""
+    pending, seen, sources = [parent], set(), {}
+    while pending:
+        ref = pending.pop()
+        if ref.artifact_id in seen:
+            continue
+        seen.add(ref.artifact_id)
+        manifest = store.verify(ref)
+        metadata, operation = manifest["metadata"], manifest["operation"]["name"]
+        if (
+            operation.startswith(("nemo_normalization_order:", "normalize:"))
+            and metadata.get("normalization_order_status") == "completed"
+        ):
+            source = metadata.get("source_id")
+            if not source or (source in sources and sources[source] != ref):
+                msg = (
+                    "DF requires one fixed normalized view per source; select a consistent source version in the Pool"
+                )
+                raise ContractError(msg)
+            sources[source] = ref
+        else:
+            pending.extend(ArtifactRef(**value) for value in manifest["inputs"])
+    if not sources:
+        msg = "No certified normalized source layout is available for Marin DF; cleaned/deduplicated text cannot substitute for it"
+        raise ContractError(msg)
+    return tuple(sources[source] for source in sorted(sources))
 
 
 def ngram_config(policy: dict[str, Any]) -> NGramConfig:
@@ -65,7 +96,9 @@ def eval_feature_rows(
             yield {"hash": value, "target_id": entry["target_id"], "eval_id": row[entry["record_id_field"]]}
 
 
-def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, Any], executor: BaseExecutor) -> Path:  # noqa: C901
+def build_eval_index(  # noqa: C901
+    manifest: dict[str, Any], folder: Path, policy: dict[str, Any], executor: BaseExecutor, *, batch_rows: int = 1024
+) -> Path:
     import dupekit
     from nemo_curator.pipeline import Pipeline
     from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
@@ -73,6 +106,7 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
     from nemo_curator.tasks import DocumentBatch, FileGroupTask
 
     from .curator_stages import EvalFeatureStage
+    from .evaluation_references import create_reference_tables
 
     folder.mkdir(parents=True, exist_ok=False)
     sealed = folder / "sealed-inputs"
@@ -93,21 +127,29 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
         if file_sha256(frozen) != entry["sha256"]:
             msg = "Evaluation input changed while being frozen"
             raise ContractError(msg)
+        references = create_reference_tables(
+            frozen, entry, folder / "reference-tables" / digest(entry), batch_rows=batch_rows
+        )
         outputs = Pipeline(
             name=f"marin_eval_index_{index}",
             stages=[
-                ParquetReaderStage(fields=[entry["text_field"], entry["record_id_field"]]),
+                ParquetReaderStage(fields=["protected_text", "record_id"]),
                 EvalFeatureStage(
                     entry={
                         **entry,
+                        "text_field": "protected_text",
+                        "record_id_field": "record_id",
                         "require_self_match": reference_policies[entry["reference_id"]]["require_self_match"],
                     },
                     policy=policy,
                 ),
                 ParquetWriter(path=str(folder / f"index-{index:06d}"), mode="error"),
             ],
-        ).run(executor=executor, initial_tasks=[FileGroupTask(data=[str(frozen)], dataset_name="sealed_eval")])
-        if len(outputs or []) != 1:
+        ).run(
+            executor=executor,
+            initial_tasks=[FileGroupTask(data=[str(path)], dataset_name="sealed_eval") for path in references],
+        )
+        if len(outputs or []) != len(references):
             msg = "Every sealed evaluation input must have an index receipt"
             raise ContractError(msg)
         for task in outputs:

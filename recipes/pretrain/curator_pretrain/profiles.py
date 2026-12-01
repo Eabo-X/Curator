@@ -12,6 +12,7 @@ from ._vendor.marin_cluster import ClusterDedupParams
 from ._vendor.marin_decon import MIN_SHORT_EXACT_TOKENS
 from .contracts import MARIN_COMMIT, ContractError, digest, file_sha256
 from .dedup import MinHashParams
+from .stage_parameters import load_stage_parameters, marin_defaults
 
 DEFAULT_PROFILES = Path(__file__).resolve().parents[1] / "configs" / "marin-profiles.json"
 
@@ -38,7 +39,58 @@ def _positive(value: object, name: str) -> None:
         raise ContractError(msg)
 
 
+def _validate_policy_shape(policy: dict[str, Any]) -> None:
+    expected = {
+        "normalize": {
+            "text_conversion",
+            "max_whitespace_run_chars",
+            "target_partition_bytes",
+            "dedup_mode",
+            "bare",
+            "drop_fields",
+        },
+        "dedup": {"minhash", "verification", "limits", "keep_fuzzy_duplicates"},
+        "decontamination": {
+            "mode",
+            "ngram_length",
+            "stride",
+            "paragraph_delimiter",
+            "overlap_threshold",
+            "min_matched_features",
+            "min_short_exact_tokens",
+            "feature_hash",
+            "estimated_feature_count",
+            "false_positive_rate",
+            "common_features",
+        },
+    }
+    if set(policy) != set(expected) or any(
+        not isinstance(policy[key], dict) or set(policy[key]) != keys for key, keys in expected.items()
+    ):
+        msg = "Unknown or missing Marin semantic policy parameters"
+        raise ContractError(msg)
+    nested = (
+        (policy["dedup"]["limits"], {"maximum_document_chars", "maximum_cluster_chars", "max_cluster_size"}),
+        (
+            policy["decontamination"]["common_features"],
+            {
+                "source_sample_docs",
+                "source_common_fraction",
+                "source_common_min_abs",
+                "global_sample_docs",
+                "global_common_min_abs",
+                "global_common_min_sources",
+                "sample_order",
+            },
+        ),
+    )
+    if any(not isinstance(section, dict) or set(section) != keys for section, keys in nested):
+        msg = "Unknown or missing Marin limits/common-feature parameters"
+        raise ContractError(msg)
+
+
 def validate_policy(policy: dict[str, Any]) -> None:
+    _validate_policy_shape(policy)
     normalize = policy["normalize"]
     _positive(normalize["max_whitespace_run_chars"], "max_whitespace_run_chars")
     _positive(normalize["target_partition_bytes"], "target_partition_bytes")
@@ -86,18 +138,24 @@ def validate_policy(policy: dict[str, Any]) -> None:
         raise ContractError(msg)
 
 
-def load_profiles(path: Path = DEFAULT_PROFILES) -> dict[str, Any]:
+def load_profiles(path: Path = DEFAULT_PROFILES, *, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
     path = path.resolve(strict=True)
     blob = json.loads(path.read_text(encoding="utf-8"))
-    expected = {"schema_version", "reference_commit", "default_profile", "defaults", "profiles", "source_bindings"}
-    if not isinstance(blob, dict) or set(blob) != expected or blob["schema_version"] != "1.0":
+    expected = {"schema_version", "reference_commit", "default_profile", "profiles", "source_bindings"}
+    legacy = isinstance(blob, dict) and blob.get("schema_version") == "1.0"
+    if legacy:
+        expected.add("defaults")
+    if not isinstance(blob, dict) or set(blob) != expected or blob["schema_version"] not in {"1.0", "1.1"}:
         msg = "Invalid processing profiles schema"
         raise ContractError(msg)
     if blob["reference_commit"] != MARIN_COMMIT:
         msg = "Processing profiles must name the pinned Marin commit"
         raise ContractError(msg)
-    baseline = json.loads(DEFAULT_PROFILES.read_text(encoding="utf-8"))["defaults"]
-    defaults = _overlay(baseline, blob["defaults"])
+    baseline = defaults if defaults is not None else marin_defaults(load_stage_parameters())
+    defaults = _overlay(baseline, defaults or {})
+    if legacy:
+        defaults = _overlay(defaults, blob["defaults"])
+    validate_policy(defaults)
     resolved = {}
     for name, spec in blob["profiles"].items():
         if set(spec) != {"version", "description", "overrides"} or not spec["version"] or not spec["description"]:
@@ -109,7 +167,13 @@ def load_profiles(path: Path = DEFAULT_PROFILES) -> dict[str, Any]:
     if blob["default_profile"] not in resolved or any(v not in resolved for v in blob["source_bindings"].values()):
         msg = "Source bindings and the default must reference defined processing profiles"
         raise ContractError(msg)
-    return {**blob, "profiles": resolved, "file_sha256": file_sha256(path)}
+    return {
+        **blob,
+        "defaults": defaults,
+        "legacy_defaults_override": legacy,
+        "profiles": resolved,
+        "file_sha256": file_sha256(path),
+    }
 
 
 def source_profile(config: dict[str, Any], source_id: str) -> dict[str, Any]:
@@ -120,11 +184,16 @@ def source_profile(config: dict[str, Any], source_id: str) -> dict[str, Any]:
         msg = f"Undefined processing profile: {name}"
         raise ContractError(msg)
     spec = profiles["profiles"][name]
+    policy = deepcopy(spec["policy"])
+    source_recipe = source.get("resolved_source_recipe", {})
+    policy = _overlay(policy, {"normalize": source_recipe.get("normalize", {})})
+    validate_policy(policy)
     return {
         "name": name,
         "version": spec["version"],
-        "policy_sha256": spec["policy_sha256"],
-        "policy": deepcopy(spec["policy"]),
+        "policy_sha256": digest(policy),
+        "policy": policy,
+        "source_recipe_sha256": source_recipe.get("recipe_sha256"),
     }
 
 

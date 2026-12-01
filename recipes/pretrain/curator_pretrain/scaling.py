@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 from .config import REPOSITORY, _bounds
 from .contracts import ContractError
 from .profiles import source_profile
-from .raw_formats import NORMALIZATION_FORMATS, raw_format
+from .raw_formats import NORMALIZATION_FORMATS, raw_format, raw_layout
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -28,7 +28,7 @@ def _layout(filename: str) -> dict[str, Any]:
         msg = "Contributor inputs must stay outside the source repository"
         raise ContractError(msg)
     kind = raw_format(path)
-    if kind != "parquet":
+    if raw_layout(path) != ("parquet", None):
         return {
             "path": str(path),
             "format": kind,
