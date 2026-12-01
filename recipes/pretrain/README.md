@@ -11,6 +11,8 @@
 
 **逐层操作必读：[L0–L4 标签、真实证据和验收边界](LAYERS.md)**。其中逐层区分数据集 metadata 与逐条 Parquet 标签，定义 L3 的 score/bucket/cluster/domain、两种 representation，以及 L4 的专项报告和停止条件。
 
+**大规模处理：[分片、CPU/内存/I/O 参数与当前扩展边界](SCALING.md)**。0.7.1 修正 raw Parquet 索引列被旧 Pandas 路径丢弃的问题，重新 normalize 的版本规则也在其中。
+
 **L0–L2 标准以 [Marin 最终对齐复查](MARIN_ALIGNMENT.md) 为准**：列明固定源码、默认参数、已修正差异、必需/尽力验收及仍未取得的运行证据。不要把“参数已对齐”读成“生产主线已验收”。
 
 本项目以 NVIDIA NeMo Curator 的组件与执行器为基础，Marin 提供去重、去污和聚类标准，CLIMB 提供 Data Mix 结构。`curator_pretrain` 是项目的配方、追踪与必要适配层；正式计算通过 NeMo Stage 编排。
@@ -77,6 +79,8 @@ Crater 外网下载失败时，先在当前命令使用清华、华为或腾讯�
 下面所有 `/absolute/path/...` 和 `<...>` 都需要替换为真实路径或运行返回的身份。模板的 `tracking_root` 指向个人空间占位路径；Crater 使用已核实的 `/mnt/shared/user/<用户名>/...`。未经用户明确授权，`/mnt/shared/team/Data` 及其全部别名/后代路径只读，不向其中试写、建目录、同步或修改权限。本持续任务仅对 `/mnt/shared/team/Data/Curator/eval_bench` 的指定评测下载、清单与校验已有明确授权，不能扩大到 L0–L4 或其他团队目录。recipe 的不可变快照以 ArtifactRef 指向个人 `tracking/sources` 或 `tracking/artifacts`；目录名不会自动授予等级。数据、模型、checkpoint 和运行结果均位于源码仓库外。
 
 <a id="data-contributors"></a>
+
+大规模 L0 → L2 先读 [分片与吞吐指南](SCALING.md)，运行 `scale-plan` 查看真实 Parquet 布局和当前阻塞点。新增的批读取、单次 select 读入、属性类型缓存和流式 DF 已接线；整来源总量保护、多逻辑分区和 driver join 的限制仍保留，不能只增加 CPU 数或放大上限后直接提交大作业。
 
 ## 第一类贡献：从 L0 开始贡献数据与派生结果
 
@@ -646,7 +650,7 @@ NeMo 原生 `DocumentBatch`、文本 Reader/Writer 和去重算法没有项目�
 
 去污以 13 个 whitespace words、双换行段、0.5 overlap、普通分支至少 2 个不同特征为基线。短整条记录、单特征及整条 fallback 由完整 pinned 内核处理。污染标记来自致因命中集合，不能仅用 max overlap。公共特征使用文档频率 DF，在一篇文档内计一次，并同时从 overlap 分子、分母中排除。生产参考 Bloom 容量是 50000000 个特征、单特征 FPR 为 1e-9，不能误用辅助函数的 1000000 默认值。
 
-输出保留全部命中正文、逐条决定、公共特征证据和 hash→target/eval ID 的 Parquet 索引；不是只保留每 shard 8 条样例。每条必需 eval 还必须产生可匹配特征并能自匹配，否则停止并要求修正提取策略。Bloom 缓存也用 Parquet binary 列保存。Literal 共享片段、误报/漏报与真实注入审计仍属验收内容，Bloom 结果不代替这些检查。
+输出保留全部命中正文、逐条决定、公共特征证据和 hash→target/eval ID 的 Parquet 索引；不是只保留每 shard 8 条样例。Eval Manifest 2.2 用 `reference_id` 区分 Marin 的验收模式：LMH 检查必需任务加载、真实非空 leaf 数与行数；AA 等强制套件逐条检查特征和自匹配。不能把 LMH 的“必需加载”误解成全部记录必须 self-match，也不能用 LMH 身份放松其他套件。无特征的 LMH 原记录仍保留。字段及版本迁移见 [Eval 说明](EVAL_BENCH.md)。Bloom 缓存也用 Parquet binary 列保存。Literal 共享片段、误报/漏报与真实注入审计仍属验收内容，Bloom 结果不代替这些检查。
 
 ### Marin Dedup：误删和漏检的反面案例
 

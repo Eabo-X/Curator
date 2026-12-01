@@ -13,14 +13,29 @@
 
 `eval_bench/catalog.json` 保存目录快照；`materialization-inventory.parquet` 记录各目标的实际下载/范围/verifier 状态；每个 benchmark/revision 下保存 `records.parquet`、原始字节归档、manifest 以及 verifier 来源。下载成功先标 `downloaded_unsealed`，不生成通过验收的假记录。
 
-2026-11-30 已通过镜像取得以下两项完整公开 test 文件及对应官方 verifier 源码，镜像字节均与固定提交的官方 Git blob 哈希核对，并保存 SHA-256。当前材料清单仍是 `union_unsealed`，不能代替全量封存；后续进度以团队目录中的 inventory 为准。
+以下为 2026-11-30 最初取得的两项完整公开 test 文件与官方 verifier 的固定实例，不是实时下载数量统计；镜像字节均与固定提交的官方 Git blob 哈希核对，并保存 SHA-256。当前材料清单仍是 `union_unsealed`，不能代替全量封存；后续进度以各版本批次的 manifest、实际校验和范围状态为准。
 
 | 已下载材料 | 固定 revision | 行数与 verifier |
 | --- | --- | --- |
 | HumanEval | `b9453e8f1865df0a0057a1383767caa400acfbcf` | 164 条；原版 `human_eval/execution.py`，不是 HumanEval+ 增强测试。 |
 | GSM8K 英文 test | `3101c7d5072418e28b9008a6636bde82a006892c` | 1319 条；原版 `grade_school_math/dataset.py::is_correct`。 |
 
-这只是 379 个目标中的两项下载准备；提取范围审查、完整覆盖报告、评测 prompt/超时/依赖协议以及其余材料仍未全部验收。下载器不执行模型生成的代码，也不授予模型评测通过状态。
+这两项仅示范 379 个目标的材料登记；提取范围审查、完整覆盖报告、评测 prompt/超时/依赖协议以及其余材料仍未全部验收。下载器不执行模型生成的代码，也不授予模型评测通过状态。
+
+## 下载批次与范围检查
+
+扩展下载按 `runs/<transport_sha256>/` 保存不可变批次；`transport_sha256` 是完整传输包的 SHA-256，标识该批字节，不是已经 sealed 的 Eval Manifest。挂载别名可以不同，清单中的消费路径使用相对路径，目录必须核对为同一授权团队存储。
+
+- `source-inventory-256.parquet` 与 `source-assets/` 保存固定来源和原始资产；可能包含 Harness 初始化所需的 train/few-shot 辅助 split，**不能把全部 raw source-assets 自动加入去污索引**。
+- `lmh-manifest-256.json`、`records/` 与 `materialized-inventory-256.parquet` 记录 pinned Marin/Harness 真正选择的 split、记录数、提取版本和叶任务；这仍不自动满足项目明确要求的其他版本/完整范围。
+- `supplements-manifest.json` 与 `supplements/` 逐项区分完整来源、Micro210 子集和失败；不得把同一目标的多个引用相加当作完整覆盖。
+- `verifier-selection.parquet` 保存实际 metric/原版 TaskSpec 的来源及协议等待状态；冻结 verifier 代码不等于已经运行模型评测。
+
+256 指下载 I/O worker 上限，不是 CPU 进程数。传输、SHA-256 和行数校验完成后仍保持 `union_unsealed`；受限来源、自建 holdout、任务/长度/seed 或完整范围缺失时，继续保存具体等待原因。只有后面的封存流程和 `eval-check` 通过，才能用于 L2 去污。
+
+**参考任务缓存不能只用 `union_target_id` 作为键。** 同一个 union target 可合并多个独立 LMH reference，例如不同 MATH 学科、MGSM 语种或 BBH 变体。缓存须包含 `reference_id`、固定 harness/提取器、运行依赖和来源指纹；复用时核对 reference、任务名、实际 leaf 与文件 SHA。否则同一文件可能被重复报告成多个成功任务，即使合计行数看起来正常。旧批次若出现这种冲突，保留原件并标为覆盖证据待替换，逐 reference 重建，不能以传输校验通过代替语义覆盖。
+
+多个 reference 合流时，记录 ID 也须按 reference 隔离并保留原始 ID，不能仅用 leaf/split/行号。共享底层题目的引用仍分别记录各自覆盖范围；不要把重复引用相加当成新增独立题目。
 
 ## Verifier 的选择与必须记录的参数
 
@@ -44,7 +59,11 @@
 4. 对完整 379 项建立 scope details、预期记录数、coverage report 与 SHA-256，物化 `eval-template` 生成的 manifest。379 项都须显式交代；268 个必需目标完整覆盖，111 个纯 best-effort 完成下载或保存实际失败证据后，才可 sealed 并通过 `eval-check`。
 5. 将实际 sealed manifest 路径填入工作配置的 `eval_manifest`；主线再执行去污并提交 L2。部分下载、下载目录、catalog 或未封存 manifest 都不能绕过此门槛。
 
-Eval Manifest 使用 `schema_version=2.1`。每项的 `requirement` 为 `required/best_effort`；完成材料用 `coverage=complete`、正数 `expected_records` 与 `scope_reviewed` 报告。只有纯 best-effort 可使用 `coverage=unavailable_best_effort`、`expected_records=0`、真实 `failure_reason` 和同状态的失败报告；`pending`、必需项失败、无证据跳过均不通过。`required_scope` 由目录自动推导，不得收窄。TruthfulQA 的 Marin 必需部分是 Micro210 固定 10 题，完整 LMH 子任务仍按 best-effort 另行交代；项目明确要求完整的任务继续保护完整范围。
+Eval Manifest 使用 `schema_version=2.2`。每项的 `requirement` 为 `required/best_effort`；完成材料用 `coverage=complete`、正数 `expected_records` 与 `scope_reviewed` 报告。只有纯 best-effort 可使用 `coverage=unavailable_best_effort`、`expected_records=0`、真实 `failure_reason` 和同状态的失败报告；`pending`、必需项失败、无证据跳过均不通过。`required_scope` 由目录自动推导，不得收窄。TruthfulQA 的 Marin 必需部分是 Micro210 固定 10 题，完整 LMH 子任务仍按 best-effort 另行交代；项目明确要求完整的任务继续保护完整范围。
+
+**必需加载与逐条 self-match 是两种门槛。** 每个文件绑定一个 `reference_id`：固定目录中的 `lmh:...` 使用 Marin LMH gate，检查必需任务实际加载、正确 leaf 数和每个 leaf 非空；它不要求每条 LMH 文本都产生特征。AA、Uncheatable、固定补充套件及新增 `project:<target_id>` 必需套件使用逐记录特征/self-match gate，并核对上游固定记录数。一个 union target 可以包含不同模式的文件，模式由参考身份推导，贡献者不能手填布尔值绕过。
+
+LMH 文件还需填真实的 `leaf_task_field` 和固定 `task_loader_commit`，定义见 [参数表](PARAMETERS.md#eval-联合清单与材料封存)。每条原始记录都保留；无特征的 LMH 行是索引诊断，不能冒充加载失败，也不能通过删行凑出“全通过”。必需参考项缺文件、空 leaf、错误 leaf 数、强制套件缺记录仍拒绝封存。2.1 升级需要重新登记来源并发布新 manifest；冻结后的 L2 复查使用相同 gate。
 
 公开任务仍需解决用户明确指定的变体和版本；七类自建 holdout 的位置、RULER/NoLiMa 的 seed/实例以及受限数据访问未齐时保留具体 pending 状态，不随机挑选实例填满目录。
 

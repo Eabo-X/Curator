@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import xxhash
 
 from ._vendor.marin_cluster import ClusterDedupParams, find_candidate_duplicates, resolve_duplicate_clusters
@@ -48,6 +49,17 @@ class MinHashParams:
 
 def content_id(text: str) -> str:
     return xxhash.xxh3_128_hexdigest(text.encode("utf-8"))
+
+
+def arrow_text_prefix(texts: pa.Array, maximum_chars: int | None) -> pa.Array:
+    """Match Python's normalized-text prefix without per-document string objects."""
+    prefix = texts if maximum_chars is None else pc.utf8_slice_codeunits(texts, start=0, stop=maximum_chars)
+    return pc.cast(prefix, pa.string())
+
+
+def lsh_band_keys(buckets: pa.Array, band: int) -> pa.Array:
+    """Keep NeMo's exact band-prefixed decimal keys in Arrow's native kernels."""
+    return pc.binary_join_element_wise(f"b{band}_", pc.cast(pc.list_element(buckets, band), pa.string()), "")
 
 
 def canonical_source_order(row: dict[str, Any]) -> tuple[Any, ...]:

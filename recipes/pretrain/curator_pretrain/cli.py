@@ -20,6 +20,16 @@ from .validation import CHECKS, main_pipeline_plan, validation_plan
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="curator-pretrain")
     commands = parser.add_subparsers(dest="command", required=True)
+    scale = commands.add_parser(
+        "scale-plan", help="Inspect Parquet layout and current scale blockers without running jobs"
+    )
+    scale.add_argument("--config", type=Path, required=True)
+    scale.add_argument(
+        "--footer-workers", type=int, default=4, help="Concurrent footer reads, from 1 to 32; default 4"
+    )
+    scale.add_argument(
+        "--file-details", type=int, default=32, help="Per-source file details, from 0 to 1000; default 32"
+    )
     precheck = commands.add_parser(
         "preflight",
         help="Check actual input files, schema, limits, policies and runtime requirements without launching jobs",
@@ -151,7 +161,12 @@ def _preflight_command(args: argparse.Namespace) -> dict:
 
 
 def _command(args: argparse.Namespace) -> dict:
+    from .scaling import scale_plan
+
     readers = {
+        "scale-plan": lambda: scale_plan(
+            load_config(args.config), footer_workers=args.footer_workers, file_details=args.file_details
+        ),
         "preflight": lambda: _preflight_command(args),
         "eval-catalog": lambda: catalog_status(args.catalog),
         "eval-template": lambda: _write_eval_template(args),

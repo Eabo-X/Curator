@@ -13,11 +13,14 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 from .contracts import (
     L3_ATTRIBUTE_COLUMNS,
@@ -773,3 +776,19 @@ class ArtifactStore:
         for path in sorted((self.root / ref.relative_path / channel).glob("*.parquet")):
             rows.extend(pq.read_table(path).to_pylist())
         return rows
+
+    def iter_rows(
+        self, ref: ArtifactRef, channel: str = "data", *, columns: list[str] | None = None, batch_size: int = 1024
+    ) -> Iterator[dict[str, Any]]:
+        """Stream in sealed shard/row order and recheck integrity after consumption."""
+        if channel not in CHANNELS or type(batch_size) is not int or batch_size < 1:
+            msg = "Streaming requires a valid channel and a positive batch_size"
+            raise ContractError(msg)
+        self.verify(ref)
+        try:
+            for path in sorted((self.root / ref.relative_path / channel).glob("*.parquet")):
+                with pq.ParquetFile(path) as parquet:
+                    for batch in parquet.iter_batches(batch_size=batch_size, columns=columns, use_threads=False):
+                        yield from batch.to_pylist()
+        finally:
+            self.verify(ref)

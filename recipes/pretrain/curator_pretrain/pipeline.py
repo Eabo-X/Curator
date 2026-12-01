@@ -137,7 +137,9 @@ class MainPipeline(TrackedRun):
         from nemo_curator.stages.file_partitioning import FilePartitioningStage
         from nemo_curator.tasks import EmptyTask
 
-        tasks = FilePartitioningStage(file_paths=paths, files_per_partition=1).process(EmptyTask())
+        tasks = FilePartitioningStage(file_paths=paths, files_per_partition=1, include_file_size=True).process(
+            EmptyTask()
+        )
         found = {str(Path(task.data[0]).resolve()) for task in tasks if len(task.data) == 1}
         if found != {str(Path(path).resolve()) for path in paths} or len(tasks) != len(paths):
             msg = "Native file planning must cover each sealed input exactly once"
@@ -149,7 +151,15 @@ class MainPipeline(TrackedRun):
                 "project_partition_id": digest({"file": name, "input_artifact_id": parent_artifacts[name]}),
                 "project_input_artifact_id": parent_artifacts[name],
             }
-        return tasks
+        return sorted(tasks, key=lambda task: (-(task._metadata.get("task_weight") or 0), task.data[0]))
+
+    def _reader(self) -> ProcessingStage:
+        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
+
+        return ParquetReaderStage(
+            allow_empty=True,
+            read_kwargs={"use_threads": self.config.get("execution", {}).get("arrow_use_threads", False)},
+        )
 
     def _artifact_tasks(self, refs: tuple[ArtifactRef, ...]) -> list[FileGroupTask]:
         files = {}
@@ -238,15 +248,14 @@ class MainPipeline(TrackedRun):
                         context=self._context(snapshot, raw.artifact_id),
                         maximum_records=self.max_records,
                         profile=profile,
+                        batch_rows=self.config.get("execution", {}).get("parquet_batch_rows", 1024),
+                        arrow_use_threads=self.config.get("execution", {}).get("arrow_use_threads", False),
                     ),
                     Modify(
                         modifier_fn=MarinWhitespaceModifier(profile["policy"]["normalize"]["max_whitespace_run_chars"])
                     ),
-                    Score(
-                        score_fn=[content_id, content_id],
-                        text_field=["text", "text"],
-                        score_field=["id", "trace_content_hash"],
-                    ),
+                    Score(score_fn=content_id, score_field="id"),
+                    Modify(modifier_fn=str, input_fields="id", output_fields="trace_content_hash"),
                     self._writer(snapshot, raw.artifact_id),
                 ],
                 source_normalization=True,
@@ -297,7 +306,6 @@ class MainPipeline(TrackedRun):
         return self._normalize_order(source, selected)
 
     def _normalize_order(self, source: dict[str, Any], parent: ArtifactRef) -> ArtifactRef:
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
         from nemo_curator.tasks import FileGroupTask
 
         from .curator_stages import MarinNormalizationOrderStage
@@ -318,7 +326,7 @@ class MainPipeline(TrackedRun):
                 snapshot,
                 [task],
                 [
-                    ParquetReaderStage(allow_empty=True),
+                    self._reader(),
                     MarinNormalizationOrderStage(),
                     self._writer(snapshot, parent.artifact_id),
                 ],
@@ -341,14 +349,12 @@ class MainPipeline(TrackedRun):
     def _map(
         self, name: str, parent: ArtifactRef, stages: list[ProcessingStage], parameters: dict[str, Any]
     ) -> ArtifactRef:
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
-
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             self._run_tasks(
                 snapshot,
                 self._artifact_tasks((parent,)),
                 [
-                    ParquetReaderStage(allow_empty=True),
+                    self._reader(),
                     *stages,
                     self._writer(snapshot, parent.artifact_id),
                 ],
@@ -391,11 +397,8 @@ class MainPipeline(TrackedRun):
             [
                 ClearRuleSignals(),
                 *cleaner.build(),
-                Score(
-                    score_fn=[content_id, content_id],
-                    text_field=["text", "text"],
-                    score_field=["id", "trace_content_hash"],
-                ),
+                Score(score_fn=content_id, score_field="id"),
+                Modify(modifier_fn=str, input_fields="id", output_fields="trace_content_hash"),
                 Modify(modifier_fn=cleaned_level, input_fields="level"),
             ],
             {"component": cleaner.describe()},
@@ -406,11 +409,8 @@ class MainPipeline(TrackedRun):
                 changed,
                 [
                     *component.build(),
-                    Score(
-                        score_fn=[content_id, content_id],
-                        text_field=["text", "text"],
-                        score_field=["id", "trace_content_hash"],
-                    ),
+                    Score(score_fn=content_id, score_field="id"),
+                    Modify(modifier_fn=str, input_fields="id", output_fields="trace_content_hash"),
                     Modify(modifier_fn=cleaned_level, input_fields="level"),
                 ],
                 {"component": component.describe()},
@@ -461,37 +461,27 @@ class MainPipeline(TrackedRun):
         reason_field: str | None = None,
         output_level: str = "L1",
     ) -> ArtifactRef:
-        from nemo_curator.stages.text.filters.score_filter import Filter
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
-        from nemo_curator.stages.text.modifiers.modifier import Modify
-
-        from .curator_stages import KEEP_FIELD, CleaningDecisionTap
+        from .curator_stages import TrackedSelectionStage
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             tasks = self._artifact_tasks((marked,))
-            for channel in ("data", "rejected"):
-                stages = [ParquetReaderStage(allow_empty=True)]
-                if channel == "data":
-                    stages.append(
-                        CleaningDecisionTap(
-                            context=self._context(snapshot, marked.artifact_id, "decisions"), reason_field=reason_field
-                        )
-                    )
-                stages.extend(
-                    [
-                        Filter(filter_fn=bool, filter_field=KEEP_FIELD, invert=channel == "rejected"),
-                        Modify(
-                            modifier_fn=completed_l2 if output_level == "L2" and channel == "data" else restart_at_l1,
-                            input_fields="level",
-                        ),
-                        self._writer(snapshot, marked.artifact_id, channel),
-                    ]
-                )
-                outputs = self._run_tasks(snapshot, tasks, stages, channel=channel)
-                if channel == "data":
-                    receipts = [Path(task._metadata["project_decisions_receipt"]) for task in outputs]
-                    plan = {task._metadata["project_partition_id"] for task in tasks}
-                    adopt_fragments(snapshot, receipts, plan, "decisions")
+            outputs = self._run_tasks(
+                snapshot,
+                tasks,
+                [
+                    self._reader(),
+                    TrackedSelectionStage(
+                        context=self._context(snapshot, marked.artifact_id),
+                        retained_level_fn=completed_l2 if output_level == "L2" else restart_at_l1,
+                        rejected_level_fn=restart_at_l1,
+                        reason_field=reason_field,
+                    ),
+                ],
+            )
+            plan = {task._metadata["project_partition_id"] for task in tasks}
+            for channel in ("rejected", "decisions"):
+                receipts = [Path(task._metadata[f"project_{channel}_receipt"]) for task in outputs]
+                adopt_fragments(snapshot, receipts, plan, channel)
             expected = self.store.verify(marked)["counts"]["data"]
             if (
                 snapshot.counts["data"] + snapshot.counts["rejected"] != expected
@@ -515,8 +505,6 @@ class MainPipeline(TrackedRun):
         parent: ArtifactRef,
         attributes: list[dict[str, Any]],
     ) -> None:
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
-
         from .curator_stages import AttributeJoinStage
 
         expected = self.store.verify(parent)["counts"]["data"]
@@ -527,7 +515,7 @@ class MainPipeline(TrackedRun):
             snapshot,
             self._artifact_tasks((parent,)),
             [
-                ParquetReaderStage(allow_empty=True),
+                self._reader(),
                 AttributeJoinStage(attributes=attributes),
                 self._writer(snapshot, parent.artifact_id),
             ],
@@ -642,7 +630,6 @@ class MainPipeline(TrackedRun):
 
     def _decontam(self, parent: ArtifactRef, sample: ArtifactRef, reference: ArtifactRef) -> ArtifactRef:
         from nemo_curator.stages.text.filters.score_filter import Score
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
         from nemo_curator.stages.text.modifiers.modifier import Modify
 
         from .contracts import file_sha256
@@ -668,11 +655,13 @@ class MainPipeline(TrackedRun):
         def apply(snapshot: Snapshot) -> dict[str, Any]:
             cache = build_eval_index(evaluation, snapshot.work / "eval-index", policy, self._executor())
             drops, evidence = common_feature_drop_sets(
-                self.store.read_rows(sample), load_bloom(str(cache), file_sha256(cache)), policy
+                self.store.iter_rows(sample, columns=["trace_record_id", "trace_source_id", "text"]),
+                load_bloom(str(cache), file_sha256(cache)),
+                policy,
             )
             snapshot.write_rows("attributes", evidence)
             stages = [
-                ParquetReaderStage(allow_empty=True),
+                self._reader(),
                 Modify(
                     modifier_fn=marker(cache, policy, drops),
                     input_fields=[["text", "trace_source_id"]],
@@ -733,7 +722,6 @@ class MainPipeline(TrackedRun):
         )
 
     def _merge(self, refs: tuple[ArtifactRef, ...]) -> ArtifactRef:
-        from nemo_curator.stages.text.io.reader.parquet import ParquetReaderStage
         from nemo_curator.stages.text.modifiers.modifier import Modify
 
         def apply(snapshot: Snapshot) -> dict[str, Any]:
@@ -748,7 +736,7 @@ class MainPipeline(TrackedRun):
                 snapshot,
                 self._artifact_tasks(refs),
                 [
-                    ParquetReaderStage(allow_empty=True),
+                    self._reader(),
                     Modify(modifier_fn=restart_at_l1, input_fields="level"),
                     self._writer(snapshot),
                 ],

@@ -23,16 +23,25 @@ from .fragments import FragmentContext, new_fragment_folder, seal_fragment
 from .source_adapter import limit_whitespace, normalize_records, read_raw_records
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 KEEP_FIELD = "trace_clean_keep"
+
+
+def _physical_table(batch: DocumentBatch) -> pa.Table:
+    """Keep physical fields, without fragile Pandas extension-dtype/index metadata."""
+    table = batch.to_pyarrow()
+    metadata = table.schema.metadata
+    if metadata and b"pandas" in metadata:
+        table = table.replace_schema_metadata({key: value for key, value in metadata.items() if key != b"pandas"})
+    return table
 
 
 def write_native_fragment(
     context: FragmentContext, partition_id: str, batch: DocumentBatch, *, framework_task_id: str
 ) -> Path:
     """Delegate Parquet formatting to NeMo; add only the immutable commit receipt."""
-    table = batch.to_pyarrow()
+    table = _physical_table(batch)
     types = {**RECORD_COLUMN_TYPES, KEEP_FIELD: pa.bool_()}
     types["trace_rule_decision"] = pa.struct(
         [
@@ -123,7 +132,7 @@ class ClearRuleSignals(ProcessingStage[DocumentBatch, DocumentBatch]):
         return ["data"], []
 
     def process(self, batch: DocumentBatch) -> DocumentBatch:
-        table = batch.to_pyarrow()
+        table = _physical_table(batch)
         stale = [
             name
             for name in table.column_names
@@ -152,7 +161,7 @@ class MarinNormalizationOrderStage(ProcessingStage[DocumentBatch, DocumentBatch]
     def process(self, batch: DocumentBatch) -> DocumentBatch:
         return DocumentBatch(
             dataset_name=batch.dataset_name,
-            data=batch.to_pyarrow().sort_by([("id", "ascending"), ("trace_record_id", "ascending")]),
+            data=_physical_table(batch).sort_by([("id", "ascending"), ("trace_record_id", "ascending")]),
             _metadata=batch._metadata,
             _stage_perf=batch._stage_perf,
         )
@@ -168,6 +177,8 @@ class SourceNormalizationReader(BaseFileReader):
     context: FragmentContext
     maximum_records: int
     profile: dict[str, Any]
+    batch_rows: int = 1024
+    arrow_use_threads: bool = False
     allow_empty: bool = True
     name: str = "project_source_normalization_reader"
 
@@ -175,21 +186,25 @@ class SourceNormalizationReader(BaseFileReader):
         return ["data"], sorted(RECORD_COLUMN_TYPES)
 
     def _parquet_records(self, path: Path, item: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any, None]]:
-        parquet = pq.ParquetFile(path)
-        if parquet.metadata.num_rows > self.maximum_records:
-            msg = "Source partition exceeds the configured record limit; repartition the source first"
-            raise ContractError(msg)
-        frame = ParquetReaderStage().read_data([str(path)])
-        rows = iter(pa.Table.from_pandas(frame, preserve_index=False).to_pylist())
-        for group in range(parquet.num_row_groups):
-            for index in range(parquet.metadata.row_group(group).num_rows):
-                locator = {
-                    "file_order": item["file_order"],
-                    "file": item["name"],
-                    "row_group": group,
-                    "row_index": index,
-                }
-                yield locator, next(rows), None
+        """Keep Marin's physical-column view, including stored index fields."""
+        with pq.ParquetFile(path) as parquet:
+            if parquet.metadata.num_rows > self.maximum_records:
+                msg = "Source partition exceeds the configured record limit; repartition the source first"
+                raise ContractError(msg)
+            for group in range(parquet.num_row_groups):
+                index = 0
+                for batch in ParquetReaderStage.iter_file_batches(
+                    parquet, batch_size=self.batch_rows, row_groups=[group], use_threads=self.arrow_use_threads
+                ):
+                    for row in batch.to_pylist():
+                        locator = {
+                            "file_order": item["file_order"],
+                            "file": item["name"],
+                            "row_group": group,
+                            "row_index": index,
+                        }
+                        yield locator, row, None
+                        index += 1
 
     def read_task(
         self, task: FileGroupTask, read_kwargs: dict[str, Any] | None, fields: list[str] | None
@@ -266,7 +281,7 @@ class CleaningDecisionTap(ProcessingStage[DocumentBatch, DocumentBatch]):
                 if self.reason_field
                 else ("nonempty_text" if row[KEEP_FIELD] else "empty_text"),
             }
-            for row in batch.to_pyarrow().select(self.inputs()[1]).to_pylist()
+            for row in _physical_table(batch).select(self.inputs()[1]).to_pylist()
         ]
         receipt = write_native_fragment(
             self.context,
@@ -297,6 +312,12 @@ class AttributeJoinStage(ProcessingStage[DocumentBatch, DocumentBatch]):
         if set(self.columns) & PROTECTED_COLUMNS:
             msg = "Attribute joins cannot replace protected document identity or level columns"
             raise ContractError(msg)
+        self.column_types = {
+            name: pa.array([row.get(name) for row in self.attributes]).type
+            if self.attributes
+            else (pa.bool_() if name == KEEP_FIELD else pa.string())
+            for name in self.columns
+        }
 
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], ["trace_record_id"]
@@ -305,23 +326,72 @@ class AttributeJoinStage(ProcessingStage[DocumentBatch, DocumentBatch]):
         return ["data"], self.columns
 
     def process(self, batch: DocumentBatch) -> DocumentBatch:
-        table = batch.to_pyarrow()
+        table = _physical_table(batch)
         ids = table["trace_record_id"].to_pylist()
-        if not set(ids) <= set(self.mapping):
+        if not self.mapping.keys() >= set(ids):
             msg = "Attributes must cover every input record ID"
             raise ContractError(msg)
         for name in self.columns:
-            all_values = [row.get(name) for row in self.attributes]
-            value_type = (
-                pa.array(all_values).type if self.attributes else (pa.bool_() if name == KEEP_FIELD else pa.string())
-            )
-            array = pa.array([self.mapping[identity].get(name) for identity in ids], type=value_type)
+            array = pa.array([self.mapping[identity].get(name) for identity in ids], type=self.column_types[name])
             index = table.schema.get_field_index(name)
             table = table.set_column(index, name, array) if index >= 0 else table.append_column(name, array)
         return DocumentBatch(
             data=table,
             dataset_name=batch.dataset_name,
             _metadata=batch._metadata,
+            _stage_perf=batch._stage_perf,
+        )
+
+
+@dataclass
+class TrackedSelectionStage(ProcessingStage[DocumentBatch, FileGroupTask]):
+    """One source read; native Filter/Modify and Parquet writers for all outcomes."""
+
+    context: FragmentContext
+    retained_level_fn: Callable[[str], str]
+    rejected_level_fn: Callable[[str], str]
+    reason_field: str | None = None
+    name: str = "project_tracked_selection"
+
+    def inputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], sorted(
+            PROTECTED_COLUMNS | {KEEP_FIELD} | ({self.reason_field} if self.reason_field else set())
+        )
+
+    def outputs(self) -> tuple[list[str], list[str]]:
+        return ["data"], []
+
+    def process(self, batch: DocumentBatch) -> FileGroupTask:
+        from nemo_curator.stages.text.filters.score_filter import Filter
+        from nemo_curator.stages.text.modifiers.modifier import Modify
+
+        context = self.context
+        if not batch.task_id or not batch._metadata.get("project_partition_id"):
+            msg = "Selection requires the incoming framework task identity and the declared partition"
+            raise ContractError(msg)
+        decisions = FragmentContext(
+            context.attempt_root, context.application_id, context.attempt_id, context.input_artifact_id, "decisions"
+        )
+        batch = CleaningDecisionTap(context=decisions, reason_field=self.reason_field).process(batch)
+        receipts = {}
+        for channel, level_fn in (("data", self.retained_level_fn), ("rejected", self.rejected_level_fn)):
+            selected = Filter(filter_fn=bool, filter_field=KEEP_FIELD, invert=channel == "rejected").process(batch)
+            selected = Modify(modifier_fn=level_fn, input_fields="level").process(selected)
+            output_context = FragmentContext(
+                context.attempt_root, context.application_id, context.attempt_id, context.input_artifact_id, channel
+            )
+            receipts[channel] = write_native_fragment(
+                output_context, batch._metadata["project_partition_id"], selected, framework_task_id=batch.task_id
+            )
+        return FileGroupTask(
+            dataset_name=batch.dataset_name,
+            data=[str(receipts["data"].parent / "data.parquet")],
+            _metadata={
+                **batch._metadata,
+                "project_fragment_receipt": str(receipts["data"]),
+                "project_rejected_receipt": str(receipts["rejected"]),
+                "project_decisions_receipt": batch._metadata["project_decisions_receipt"],
+            },
             _stage_perf=batch._stage_perf,
         )
 
@@ -341,7 +411,7 @@ class EvalFeatureStage(ProcessingStage[DocumentBatch, DocumentBatch]):
     def process(self, batch: DocumentBatch) -> DocumentBatch:
         from .decontamination import eval_feature_rows
 
-        rows = list(eval_feature_rows(batch.to_pyarrow().to_pylist(), self.entry, self.policy))
+        rows = list(eval_feature_rows(_physical_table(batch).to_pylist(), self.entry, self.policy))
         schema = pa.schema([("hash", pa.uint64()), ("target_id", pa.string()), ("eval_id", pa.string())])
         return DocumentBatch(
             data=pa.Table.from_pylist(rows, schema=schema),

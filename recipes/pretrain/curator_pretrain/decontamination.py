@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import shutil
-from collections import Counter, defaultdict
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,7 +16,7 @@ from ._vendor.marin_decon import NGramConfig, _bloom_hash, _document_overlap_and
 from .contracts import ContractError, file_sha256
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Iterator
+    from collections.abc import Callable, Container, Iterable, Iterator
 
     from nemo_curator.backends.base import BaseExecutor
 
@@ -80,7 +80,7 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
     _freeze_coverage_reports(manifest, folder / "sealed-coverage")
     bloom = dupekit.Bloom(policy["estimated_feature_count"], policy["false_positive_rate"])
     features = 0
-    requirements = {target["target_id"]: target["requirement"] for target in manifest["targets"]}
+    reference_policies = manifest["reference_validation_policies"]
     for index, entry in enumerate(manifest["files"]):
         path = Path(manifest["manifest_directory"]) / entry["path"]
         if file_sha256(path) != entry["sha256"]:
@@ -98,7 +98,10 @@ def build_eval_index(manifest: dict[str, Any], folder: Path, policy: dict[str, A
             stages=[
                 ParquetReaderStage(fields=[entry["text_field"], entry["record_id_field"]]),
                 EvalFeatureStage(
-                    entry={**entry, "require_self_match": requirements[entry["target_id"]] == "required"},
+                    entry={
+                        **entry,
+                        "require_self_match": reference_policies[entry["reference_id"]]["require_self_match"],
+                    },
                     policy=policy,
                 ),
                 ParquetWriter(path=str(folder / f"index-{index:06d}"), mode="error"),
@@ -139,39 +142,50 @@ def load_bloom(path: str, sha256: str) -> Container[int]:
 
 
 def common_feature_drop_sets(
-    rows: list[dict[str, Any]],
+    rows: Iterable[dict[str, Any]],
     membership: Container[int],
     policy: dict[str, Any],
 ) -> tuple[dict[str, frozenset[int]], list[dict[str, Any]]]:
     """Consume frozen normalized shard/row order with Marin's per-document DF."""
-    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in rows:
-        by_source[row["trace_source_id"]].append(row)
     ngram, settings = ngram_config(policy), policy["common_features"]
+    by_source: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        source = row["trace_source_id"]
+        if source not in by_source:
+            by_source[source] = {
+                "seen": 0,
+                "local": Counter(),
+                "global": Counter(),
+                "local_docs": 0,
+                "global_docs": 0,
+                "sample": [],
+            }
+        state = by_source[source]
+        index = state["seen"]
+        state["seen"] += 1
+        if index >= settings["global_sample_docs"] or not row["text"]:
+            continue
+        hashes = {_bloom_hash(feature) for feature in _extract_features(row["text"], ngram)}
+        hashes = {value for value in hashes if value in membership}
+        state["global"].update(hashes)
+        state["global_docs"] += 1
+        local = index < settings["source_sample_docs"]
+        if local:
+            state["local_docs"] += 1
+            state["local"].update(hashes)
+        state["sample"].append(
+            {
+                "trace_record_id": row["trace_record_id"],
+                "source_id": source,
+                "sample_kind": "local_and_global" if local else "global",
+                "sample_order": index,
+            }
+        )
     local_drops, global_counts, global_sources, evidence = {}, Counter(), Counter(), []
-    for source, values in sorted(by_source.items()):
-        local_counts, source_global_counts = Counter(), Counter()
-        local_documents = global_documents = 0
-        for index, row in enumerate(values[: settings["global_sample_docs"]]):
-            text = row["text"]
-            if not text:
-                continue
-            hashes = {_bloom_hash(feature) for feature in _extract_features(text, ngram)}
-            hashes = {value for value in hashes if value in membership}
-            source_global_counts.update(hashes)
-            global_documents += 1
-            local = index < settings["source_sample_docs"]
-            if local:
-                local_documents += 1
-                local_counts.update(hashes)
-            evidence.append(
-                {
-                    "trace_record_id": row["trace_record_id"],
-                    "source_id": source,
-                    "sample_kind": "local_and_global" if local else "global",
-                    "sample_order": index,
-                }
-            )
+    for source, state in sorted(by_source.items()):
+        local_counts, source_global_counts = state["local"], state["global"]
+        local_documents, global_documents = state["local_docs"], state["global_docs"]
+        evidence.extend(state["sample"])
         threshold = max(settings["source_common_min_abs"], int(settings["source_common_fraction"] * local_documents))
         local_drops[source] = frozenset(value for value, count in local_counts.items() if count >= threshold)
         global_counts.update(source_global_counts)
