@@ -12,6 +12,7 @@ from .artifacts import ArtifactStore
 from .config import RECIPE_DIR, load_config
 from .eval_catalog import DEFAULT_CATALOG, catalog_status, check_eval_manifest, manifest_template
 from .extensions import component_catalog
+from .incremental import build_update_plan
 from .pipeline import MainPipeline
 from .queries import compare_artifacts, trace_record
 from .validation import CHECKS, main_pipeline_plan, validation_plan
@@ -57,6 +58,11 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="Plan from a sealed normalized L1 artifact ID; repeat for multiple inputs",
     )
+    update = commands.add_parser(
+        "plan-update", help="Compare source files with a previous plan; do not execute or reuse stage outputs"
+    )
+    update.add_argument("--config", type=Path, required=True)
+    update.add_argument("--previous-plan", type=Path, help="JSON output saved from an earlier plan-update")
     run = commands.add_parser("run", help="Execute the NeMo-native L0/L1/dedup/decontam composition on Linux")
     run.add_argument("--config", type=Path, required=True)
     run.add_argument("--until", choices=["ingest", "normalize", "clean", "dedup", "decontam"], default="clean")
@@ -177,6 +183,10 @@ def _command(args: argparse.Namespace) -> dict:
         "validation-plan": lambda: validation_plan(args.kind, args.eval_manifest),
         "components": lambda: component_catalog(
             load_config(args.config, check_files=False, require_sources=False), RECIPE_DIR
+        ),
+        "plan-update": lambda: build_update_plan(
+            load_config(args.config, require_sources=False),
+            json.loads(args.previous_plan.read_text(encoding="utf-8")) if args.previous_plan else None,
         ),
     }
     return readers[args.command]() if args.command in readers else _pipeline_command(args)
