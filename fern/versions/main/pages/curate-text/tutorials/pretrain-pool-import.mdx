@@ -1,0 +1,275 @@
+---
+description: "校验外部已完成的去污染、CPT 报告和准入决定，封存可追溯的语料 Pool"
+categories: ["tutorials"]
+tags: ["pretraining", "provenance", "data-curation"]
+personas: ["data-scientist-focused", "mle-focused"]
+difficulty: "advanced"
+content_type: "tutorial"
+modality: "text-only"
+---
+
+# 导入已经验收的语料 Pool
+
+`curator-pretrain import-pool` 接收外部已经完成的数据清理、去污染、CPT 评测和准入决定，校验其版本与依赖，再发布一个不可变的 Pool 引用清单。命令保存原始 Parquet 分片和证据文件，不运行训练或替外部实验作出准入判断。
+
+每个候选需要一组非空文档分片、一份完成的去污染证据、一份完成的 CPT 报告，以及明确的 `approved` 决定。所有证据必须绑定同一份候选数据和同一版评测集。发布前还会检查新候选与历史 Pool 的全部 `trace_record_id`，跨分片、跨候选和跨历史版本都不能重复。
+
+## 运行命令与读取结果
+
+在已安装本项目及其 Python 依赖的环境中执行：
+
+```bash
+python -m curator_pretrain import-pool \
+  --root /absolute/path/to/artifact-store \
+  --manifest /absolute/path/to/import-manifest.json
+```
+
+`--root` 是可写的 artifact store，必须位于源码仓库之外。新导入的产物与引用的已有产物使用同一个 store。命令不修改外部输入文件。
+
+成功时退出码为 `0`，标准输出是 JSON。以下为关键字段摘录：
+
+```json
+{
+  "pipeline_run_id": "run_...",
+  "status": "pool_imported",
+  "execution_mode": "external_pool_import",
+  "input_pool": {
+    "artifact_id": "artifact_...",
+    "relative_path": "artifacts/artifact_...",
+    "manifest_sha256": "<sealed-pool-manifest-sha256>"
+  },
+  "experiments_executed": false
+}
+```
+
+保存整个 `input_pool` 对象，不能只保存目录名。完整输出还包含 `artifacts` 和 `documents` 引用对象数组；后者只列出本次供应的候选，合并后的完整文档清单在 Pool 的封存元数据和 `raw/pool.json` 中。
+
+可使用原有检查入口验证发布结果：
+
+```bash
+python -m curator_pretrain inspect \
+  --root /absolute/path/to/artifact-store \
+  --artifact-id artifact_...
+```
+
+配置、证据或数据契约错误通常返回 `2`，原因写入标准错误。读取结果中的 `status`，不要仅依据目录是否存在判断导入完成。
+
+## 准备文档与导入清单
+
+每个 Parquet 分片必须有以下列，附加列保持原样：
+
+| 列 | 校验要求 |
+| --- | --- |
+| `text` | 非空值的字符串列；允许空字符串 |
+| `trace_record_id` | 非空字符串；在最终 Pool 所有文档中唯一 |
+| `trace_source_snapshot_id` | 非空字符串，保留外部来源快照身份 |
+| `trace_source_id` | 非空字符串，必须与候选的 `source_id` 一致 |
+| `trace_content_hash` | 非空字符串；导入不重新计算正文哈希 |
+| `level` | `L1`、`L2` 或 `L3` |
+| `trace_source_revision` | 可选；存在时不得为空，并须与候选的 `revision` 一致 |
+
+字符串及其字典编码可以保留。语言、内容类型和其他业务标签可作为附加列传递；导入命令不会推断或补齐这些标签。单个空分片可以保留，但整个候选必须至少有一条记录。
+
+导入清单使用 `schema_version: "1.0"`。下面展示文件模式，所有 SHA-256 占位符都要替换为对应文件的实际字节哈希：
+
+```json
+{
+  "schema_version": "1.0",
+  "eval_manifest": "eval/manifest.json",
+  "previous_pool": null,
+  "candidates": [
+    {
+      "source_id": "dataset-a",
+      "revision": "v1",
+      "documents": {
+        "files": [
+          {"path": "data/part-000.parquet", "sha256": "<parquet-sha256>"},
+          {"path": "data/part-001.parquet", "sha256": "<parquet-sha256>"}
+        ]
+      },
+      "decontamination": {"path": "decontamination.json", "sha256": "<proof-sha256>"},
+      "evaluation": {"path": "evaluation.json", "sha256": "<report-sha256>"},
+      "decision": {"path": "decision.json", "sha256": "<decision-sha256>"}
+    }
+  ]
+}
+```
+
+文档和三份证据的相对路径均以导入清单所在目录为基准；也可提供绝对路径。`documents.files` 的顺序参与候选身份计算，同一个文件不能在一个候选中重复出现。每次导入中，同一组 `source_id`、`revision` 只能出现一次。
+
+### 固定评测集
+
+`eval_manifest` 指向如下评测清单。其数据文件路径必须位于清单所在目录内，不能使用绝对路径或 `..`：
+
+```json
+{
+  "status": "sealed",
+  "eval_suite_id": "evaluation-suite-a",
+  "revision": "v1",
+  "files": [
+    {
+      "path": "held-out.jsonl",
+      "sha256": "<held-out-file-sha256>",
+      "revision": "v1",
+      "extraction_policy_version": "extract-v1"
+    }
+  ]
+}
+```
+
+导入会读取并校验这些实际文件。所有去污染、报告和决定中的 `eval_manifest_sha256` 都是这个评测清单文件本身的 SHA-256，不是其中某个评测文件的哈希。
+
+## 绑定候选与外部证据
+
+三份外部证据都必须包含以下绑定字段：
+
+```json
+{
+  "schema_version": "1.0",
+  "candidate_digest": "<candidate-digest>",
+  "eval_manifest_sha256": "<evaluation-manifest-file-sha256>"
+}
+```
+
+对于文件模式，`candidate_digest` 是下面对象的规范 JSON 的 SHA-256。分片顺序、分片字节数、分片哈希、来源和版本都参与计算，文件路径不参与：
+
+```json
+{
+  "source_id": "dataset-a",
+  "revision": "v1",
+  "shards": [
+    {"sha256": "<part-000-sha256>", "bytes": 12345},
+    {"sha256": "<part-001-sha256>", "bytes": 23456}
+  ]
+}
+```
+
+建议直接使用项目函数，避免 JSON 排序或编码不一致：
+
+```python
+from pathlib import Path
+from curator_pretrain.contracts import file_sha256
+from curator_pretrain.pool_import import candidate_digest
+
+paths = [Path("data/part-000.parquet"), Path("data/part-001.parquet")]
+identity = candidate_digest("dataset-a", "v1", [
+    {"sha256": file_sha256(path), "bytes": path.stat().st_size}
+    for path in paths
+])
+```
+
+规范 JSON 使用 UTF-8、排序后的键、紧凑分隔符，禁止 NaN 或 Infinity。导入清单中声明的各文件 SHA-256 则直接针对文件原始字节；改变 JSON 缩进也会改变文件哈希。
+
+### 去污染证据
+
+`decontamination.json` 在共同绑定字段之外，必须提供：
+
+```json
+{
+  "status": "completed",
+  "policy_version": "decontamination-policy-v1"
+}
+```
+
+这是外部执行结果的声明。导入校验该声明与数据、评测版本的绑定，不重新运行去污染算法。
+
+### CPT 报告
+
+`evaluation.json` 在共同绑定字段之外，必须提供以下结构。下面的标识、预算和指标值仅演示格式，交付时必须由已完成的外部实验填写：
+
+```json
+{
+  "status": "completed",
+  "experiment_id": "completed-experiment-id",
+  "experiment": {
+    "base_checkpoint": {"id": "checkpoint-id", "revision": "fixed-revision"},
+    "tokenizer": {"id": "tokenizer-id", "revision": "fixed-revision"},
+    "effective_token_budget": 1000000,
+    "seed": 42,
+    "training_parameters": {"sequence_length": 2048}
+  },
+  "control_fingerprint": "<digest-of-experiment-object>",
+  "effective_tokens": {"baseline": 1000000, "candidate": 1000000},
+  "metrics": {"held_out_loss_delta": -0.01},
+  "evidence_files": [
+    {"path": "training.log", "sha256": "<log-file-sha256>"}
+  ]
+}
+```
+
+`control_fingerprint` 使用 `curator_pretrain.contracts.digest(experiment)` 计算。`baseline` 和 `candidate` 的 `effective_tokens` 都必须等于声明的正整数预算；`metrics` 必须含至少一个有名字的有限数值。
+
+`evidence_files` 可以省略。提供时，每个文件都必须非空、哈希匹配；其相对路径以 **CPT 报告所在目录** 为基准。导入会将这些文件和原始报告一起封存。该接口不单独接收 A/B 采样比例字段，也不验证训练日志里的实际配比；应由外部实验及其准入策略保证比较条件。
+
+### 准入决定
+
+`decision.json` 在共同绑定字段之外，必须提供：
+
+```json
+{
+  "report_sha256": "<evaluation-json-file-sha256>",
+  "decision": "approved",
+  "decision_policy_version": "admission-policy-v1"
+}
+```
+
+文件模式下，`report_sha256` 必须是此次供应的 CPT 报告文件的哈希。`rejected`、`needs_repeat` 或缺失决定都不能入池。导入不会根据指标值自行生成批准决定。
+
+## 扩充历史 Pool 与复用已有产物
+
+扩充 Pool 时，将上次结果的完整 `input_pool` 对象填入 `previous_pool`。新 Pool 继承历史文档与准入证据，并加入本次通过检查的候选。历史 Pool 保持原样，新的结果拥有新的 artifact 身份。
+
+同一来源版本已经在历史 Pool 中时，必须复用其精确文档引用；重新复制相同分片作为新文档会被拒绝。已有文档、报告和决定都使用完整的三字段引用，例如：
+
+```json
+{
+  "artifact_id": "artifact_documents",
+  "relative_path": "artifacts/artifact_documents",
+  "manifest_sha256": "<document-manifest-sha256>"
+}
+```
+
+取得文档、报告、决定各自的完整引用后，可以构造候选：
+
+```python
+candidate = {
+    "source_id": "dataset-a",
+    "revision": "v1",
+    "documents": {"artifact_ref": document_ref},
+    "evaluation": {"artifact_ref": evaluation_ref},
+    "decision": {"artifact_ref": decision_ref},
+}
+```
+
+引用模式下不要再填写 `decontamination`：已有文档必须已经携带匹配的完成状态、来源版本和评测版本。已有报告必须指向该精确文档，已有决定必须指向本次供应的精确文档和报告。
+
+若已有文档配合新证据文件，候选绑定值使用 `digest(document_artifact_ref)`；若报告使用已有引用，则新决定中的 `report_sha256` 使用该报告引用的 `manifest_sha256`。这与直接导入新分片的 digest 规则不同。
+
+发布前的全局唯一检查覆盖历史和新增文档。相同 document artifact 的精确引用只计一次；不同 artifact 即使来源不同，只要出现相同 `trace_record_id` 就会拒绝发布。此检查针对记录身份，不会自动识别正文内容重复，也不会替代跨来源去重。
+
+`verify_pool` 核查已封存文件、精确引用、准入报告与历史祖先关系；它不承诺对任意已有或手工构造的 Pool 重新进行全量记录 ID 审计。本文的全局唯一保证发生在 `import-pool` 发布最终 Pool 之前。
+
+## 失败、重试与发布边界
+
+相同导入清单、输入文件、代码和依赖再次执行时，导入回执会找到原运行，复用已经完整封存的节点。也可以显式恢复：
+
+```bash
+python -m curator_pretrain import-pool \
+  --root /absolute/path/to/artifact-store \
+  --manifest /absolute/path/to/import-manifest.json \
+  --resume-run-id run_...
+```
+
+完整的记录 ID 校验会单独封存为一个 proof，绑定最终全部文档引用与记录总数。如果之后 Pool 发布被中断，恢复时可以复用该 proof，避免重建全量 ID 索引。复用仍会重新检查产物完整性，不是跳过哈希校验。
+
+失败可能留下已经完成的文档、报告或校验 proof，但它们不能代替成功发布的 Pool。出现跨历史 ID 冲突时，不会发布新的成功 Pool，原 Pool 仍可使用。同一份输入的并发导入和同一运行的并发恢复会被锁拒绝，待原进程结束后重试。
+
+显式恢复要求证据、配置、代码和依赖保持一致。临时 I/O 问题恢复后可以重试原命令；若修正了数据或证据，应更新相关 digest 与文件哈希，重新执行不带旧 `--resume-run-id` 的导入。即使候选 digest 不含路径，导入回执仍绑定解析后的配置与输入路径；搬动证据目录不保证复用同一运行。
+
+## 分片与性能边界
+
+使用多片 Parquet 可以避免将整个来源重编码成单文件。导入按原字节复制分片并保留列类型；文档校验按批次读取，最终 Pool 的全局记录 ID 使用临时磁盘 SQLite 索引，避免在 Python 集合中保留所有 ID。Pool 本身只保存文档与准入引用，不再复制一遍正文。
+
+这是单进程协调器和文件系统产物管理。输入校验、复制、封存及恢复仍会读取数据计算哈希，记录 ID 索引需要临时磁盘空间；分片清单元数据随文件数量增长。分片能改善内存与交接粒度，但不会自动获得多机并行、GPU 加速或训练吞吐收益。
+
+若上游已有封存的去污染语料，可在 Python 中以该 `curated_ref` 为 Snapshot 的声明输入，调用 `partition_sources(snapshot, curated_ref, sources)`；`sources` 是包含 `source_id` 和 `revision` 的字典元组，一次正文扫描生成独立来源产物，返回的索引元数据由 `snapshot.commit(...)` 封存。继续使用前调用 `verify_source_partitions(store, index_ref, sources, curated_ref)` 校验子产物、来源版本和分片尝试的绑定；空来源返回 `None`，不会生成空文档产物。各来源获得报告和批准后再交给导入入口，发布时仍对历史 Pool 与新增文档一起进行全局 ID 索引检查。

@@ -21,6 +21,10 @@ from .validation import CHECKS, main_pipeline_plan, validation_plan
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="curator-pretrain")
     commands = parser.add_subparsers(dest="command", required=True)
+    pool_import = commands.add_parser("import-pool", help="Check external handoff evidence without bypassing layer gates")
+    pool_import.add_argument("--root", type=Path, required=True)
+    pool_import.add_argument("--manifest", type=Path, required=True)
+    pool_import.add_argument("--resume-run-id")
     scale = commands.add_parser(
         "scale-plan", help="Inspect Parquet layout and current scale blockers without running jobs"
     )
@@ -169,6 +173,10 @@ def _preflight_command(args: argparse.Namespace) -> dict:
 def _command(args: argparse.Namespace) -> dict:
     from .scaling import scale_plan
 
+    if args.command == "import-pool":
+        from .pool_import import import_pool
+
+        return import_pool(args.root, args.manifest, args.resume_run_id)
     readers = {
         "scale-plan": lambda: scale_plan(
             load_config(args.config), footer_workers=args.footer_workers, file_details=args.file_details
